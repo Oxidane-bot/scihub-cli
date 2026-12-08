@@ -467,12 +467,20 @@ class SciHubClient:
                             },
                             html_snapshot_callback=_collect_html_snapshot,
                         )
+                    referer = None
+                    if candidate_source == "Sci-Hub" or "bban.top" in candidate_url.lower():
+                        for s in self.source_manager.sources.values():
+                            if s.name == "Sci-Hub":
+                                referer = getattr(s, "last_referer", None)
+                                break
+                    download_kwargs = {"referer": referer} if referer else {}
                     try:
                         try:
                             success, error_msg = self.downloader.download_file(
                                 candidate_url,
                                 output_path,
                                 progress_callback=_handle_progress if progress_callback else None,
+                                **download_kwargs,
                             )
                         except Exception as e:
                             success = False
@@ -496,7 +504,8 @@ class SciHubClient:
                             os.unlink(output_path)
                         success = False
 
-                    if "sci-hub" in candidate_url.lower():
+                    lowered_candidate = candidate_url.lower()
+                    if "sci-hub" in lowered_candidate or "bban.top" in lowered_candidate:
                         logger.warning("Sci-Hub download failed, invalidating mirror cache")
                         scihub = [
                             s for s in self.source_manager.sources.values() if s.name == "Sci-Hub"

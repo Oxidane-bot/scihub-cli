@@ -73,4 +73,7 @@ class BasicSession:
             kwargs["headers"] = headers
         headers.setdefault("Referer", f"{parsed.scheme}://{parsed.netloc}/")
 
+        if "sci-hub." in domain:
+            headers.setdefault("Cookie", "scihub_verified=1")
+
         return session.get(url, **kwargs)

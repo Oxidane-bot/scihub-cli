@@ -275,6 +275,7 @@ class FileDownloader:
         output_path: str,
         progress_callback: Callable[[int, int | None], None] | None = None,
         *,
+        referer: str | None = None,
         _html_recovery_depth: int = 0,
         _visited_urls: set[str] | None = None,
     ) -> tuple[bool, str | None]:
@@ -329,6 +330,7 @@ class FileDownloader:
                     output_path,
                     progress_callback,
                     deadline_ts=deadline_ts,
+                    referer=referer,
                 )
 
             try:
@@ -344,6 +346,7 @@ class FileDownloader:
                     progress_callback=progress_callback,
                     error_msg=error_msg,
                     visited_urls=visited_urls,
+                    referer=referer,
                     _html_recovery_depth=_html_recovery_depth,
                 )
                 if alternate_success:
@@ -472,6 +475,7 @@ class FileDownloader:
         progress_callback: Callable[[int, int | None], None] | None,
         error_msg: str,
         visited_urls: set[str],
+        referer: str | None = None,
         _html_recovery_depth: int,
     ) -> bool:
         lowered = (error_msg or "").lower()
@@ -490,6 +494,7 @@ class FileDownloader:
                 candidate,
                 output_path,
                 progress_callback,
+                referer=referer,
                 _html_recovery_depth=_html_recovery_depth + 1,
                 _visited_urls=visited_urls,
             )
@@ -847,6 +852,7 @@ class FileDownloader:
         progress_callback: Callable[[int, int | None], None] | None = None,
         *,
         deadline_ts: float | None = None,
+        referer: str | None = None,
     ) -> tuple[bool, str | None]:
         """
         Single download attempt with error classification.
@@ -866,10 +872,13 @@ class FileDownloader:
                 url,
                 interval_seconds=HostThrottle.download_interval_for(url),
             )
+            if referer:
+                logger.debug(f"[Download] Using Referer header: {referer}")
             response = self.session.get(
                 url,
                 timeout=self._effective_timeout(deadline_ts),
                 stream=True,
+                **({"headers": {"Referer": referer}} if referer else {}),
             )
 
             # Classify HTTP errors
