@@ -3,6 +3,7 @@ Sci-Hub source implementation.
 """
 
 import time
+from urllib.parse import urlparse
 
 from ..core.doi_processor import DOIProcessor
 from ..core.downloader import FileDownloader
@@ -63,6 +64,7 @@ class SciHubSource(PaperSource):
         self.doi_processor = doi_processor
         self.downloader = downloader
         self._blocked_until = 0.0
+        self.last_referer: str | None = None
 
     @property
     def name(self) -> str:
@@ -210,6 +212,7 @@ class SciHubSource(PaperSource):
             timeout_seconds=page_timeout,
             force_challenge_bypass=allow_challenge_bypass,
         )
+        referer_url = scihub_url
         if not html_content or status_code != 200:
             if can_fallback:
                 can_fallback = False
@@ -219,6 +222,8 @@ class SciHubSource(PaperSource):
                     timeout_seconds=page_timeout,
                     force_challenge_bypass=allow_challenge_bypass,
                 )
+                if html_content and status_code == 200:
+                    referer_url = fallback_url
             if not html_content or status_code != 200:
                 logger.warning(f"[Sci-Hub] Failed to access page: {status_code}")
                 return None, False, False
@@ -226,7 +231,7 @@ class SciHubSource(PaperSource):
             logger.warning(f"[Sci-Hub] Detected blocked mirror page for {mirror}")
             return None, True, True
 
-        download_url = self.parser.extract_download_url(html_content, mirror)
+        download_url = self._extract_download_url_guarded(html_content, mirror, referer_url)
         if not download_url and can_fallback:
             logger.debug(f"[Sci-Hub] Extraction failed, trying fallback: {fallback_url}")
             html_content, status_code = self.downloader.get_page_content(
@@ -235,12 +240,41 @@ class SciHubSource(PaperSource):
                 force_challenge_bypass=allow_challenge_bypass,
             )
             if html_content and status_code == 200:
-                download_url = self.parser.extract_download_url(html_content, mirror)
+                referer_url = fallback_url
+                download_url = self._extract_download_url_guarded(
+                    html_content, mirror, referer_url
+                )
 
         if download_url:
+            self.last_referer = referer_url
+            logger.debug(f"[Sci-Hub] Referer for download: {referer_url}")
             return download_url, True, False
         logger.warning(f"[Sci-Hub] Could not extract download URL for {doi} via {mirror}")
         return None, True, False
+
+    def _extract_download_url_guarded(
+        self, html_content: str | None, mirror: str, referer_url: str
+    ) -> str | None:
+        if not html_content:
+            return None
+        download_url = self.parser.extract_download_url(html_content, mirror)
+        if download_url and self._is_self_redirect(download_url, referer_url):
+            logger.debug(
+                f"[Sci-Hub] Extraction returned the page's own URL via {mirror}; "
+                "treating it as a challenge interstitial"
+            )
+            return None
+        return download_url
+
+    @staticmethod
+    def _is_self_redirect(download_url: str, page_url: str) -> bool:
+        target = urlparse(download_url)
+        page = urlparse(page_url)
+        if not target.netloc or not page.netloc:
+            return False
+        return target.netloc.lower() == page.netloc.lower() and target.path.rstrip(
+            "/"
+        ) == page.path.rstrip("/")
 
     @staticmethod
     def _should_skip_fast_fail_for_low_confidence_doi(doi: str) -> bool:
