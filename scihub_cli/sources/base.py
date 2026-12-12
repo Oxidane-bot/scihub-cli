@@ -1,55 +1,23 @@
-"""
-Abstract base class for paper sources.
-"""
+"""Interface shared by paper metadata and download sources."""
 
 from abc import ABC, abstractmethod
 
 
 class PaperSource(ABC):
-    """Abstract base class for all paper sources."""
+    """A provider that can resolve identifiers to paper PDFs."""
 
     @property
     @abstractmethod
-    def name(self) -> str:
-        """Return the name of this source (e.g., 'Sci-Hub', 'Unpaywall')."""
-        pass
+    def name(self) -> str: ...
 
     @abstractmethod
-    def can_handle(self, doi: str) -> bool:
-        """
-        Check if this source can potentially handle the given DOI.
-
-        Args:
-            doi: The DOI to check
-
-        Returns:
-            True if this source might have the paper, False otherwise
-        """
-        pass
+    def can_handle(self, doi: str) -> bool: ...
 
     @abstractmethod
-    def get_pdf_url(self, doi: str) -> str | None:
-        """
-        Get the direct PDF download URL for a given DOI.
+    def get_pdf_url(self, doi: str) -> str | None: ...
 
-        Args:
-            doi: The DOI to look up
-
-        Returns:
-            PDF URL if found, None otherwise
-        """
-        pass
-
-    def get_metadata(self, doi: str) -> dict[str, str] | None:
-        """
-        Get metadata for a paper (optional, not all sources provide this).
-
-        Args:
-            doi: The DOI to look up
-
-        Returns:
-            Dictionary with metadata (title, year, etc.) or None
-        """
+    def get_metadata(self, doi: str) -> dict | None:
+        """Return optional bibliographic and open-access metadata."""
         return None
 
     def __repr__(self) -> str:

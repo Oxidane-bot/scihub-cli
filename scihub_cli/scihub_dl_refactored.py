@@ -60,22 +60,14 @@ def _result_to_dict(result: DownloadResult) -> dict:
 
 
 def _write_failure_report(results: list[DownloadResult], output_dir: str) -> str | None:
-    download_failure_count = 0
-    download_success_count = 0
-    md_attempted_count = 0
-    md_success_count = 0
-    md_failure_count = 0
+    download_success_count = md_attempted_count = md_success_count = md_failure_count = 0
     for result in results:
         if result.success:
             download_success_count += 1
-            if result.md_success is not None:
-                md_attempted_count += 1
-            if result.md_success is True:
-                md_success_count += 1
-            elif result.md_success is False:
-                md_failure_count += 1
-        else:
-            download_failure_count += 1
+            md_attempted_count += result.md_success is not None
+            md_success_count += result.md_success is True
+            md_failure_count += result.md_success is False
+    download_failure_count = len(results) - download_success_count
 
     if not download_failure_count and not md_failure_count:
         return None
@@ -179,8 +171,9 @@ def main():
         ),
     )
 
-    parser.add_argument("input_file", help="Text file containing DOIs or URLs (one per line)")
-    parser.add_argument(
+    add = parser.add_argument
+    add("input_file", help="Text file containing DOIs or URLs (one per line)")
+    add(
         "-o",
         "--output",
         default=settings.output_dir,
@@ -204,118 +197,82 @@ def main():
         const=[],
         help="Disable the Sci-Hub source and its mirror checks for this run",
     )
-    parser.add_argument(
-        "-t",
-        "--timeout",
-        type=int,
-        default=settings.timeout,
-        help=f"Request timeout in seconds (default: {settings.timeout})",
-    )
-    parser.add_argument(
-        "-r",
-        "--retries",
-        type=int,
-        default=settings.retries,
-        help=f"Number of retries for failed downloads (default: {settings.retries})",
-    )
-    parser.add_argument(
-        "-p",
-        "--parallel",
-        type=int,
-        default=settings.parallel,
-        help=f"Number of parallel downloads (threads) (default: {settings.parallel})",
-    )
-    parser.add_argument(
-        "--to-md",
-        action="store_true",
-        help="Convert downloaded PDFs to Markdown",
-    )
-    parser.add_argument(
-        "--md-output",
-        help="Output directory for generated Markdown (default: <pdf_output>/md)",
-    )
-    parser.add_argument(
+    for short, option, default, description in (
+        ("-t", "--timeout", settings.timeout, "Request timeout in seconds"),
+        ("-r", "--retries", settings.retries, "Number of retries for failed downloads"),
+        ("-p", "--parallel", settings.parallel, "Number of parallel downloads (threads)"),
+    ):
+        add(short, option, type=int, default=default, help=f"{description} (default: {default})")
+    add("--to-md", action="store_true", help="Convert downloaded PDFs to Markdown")
+    add("--md-output", help="Output directory for generated Markdown (default: <pdf_output>/md)")
+    add(
         "--md-backend",
         default="pymupdf4llm",
         help="Markdown conversion backend (default: pymupdf4llm)",
     )
-    parser.add_argument(
-        "--md-overwrite",
-        action="store_true",
-        help="Overwrite existing Markdown files",
-    )
-    parser.add_argument(
+    add("--md-overwrite", action="store_true", help="Overwrite existing Markdown files")
+    add(
         "--md-warn-only",
         action="store_true",
         help="Do not fail the run if Markdown conversion fails",
     )
-    parser.add_argument(
+    add(
         "--trace-html",
         action="store_true",
         help="Capture and persist HTML snapshots for failed downloads",
     )
-    parser.add_argument(
-        "--trace-html-dir",
-        help="Directory for HTML snapshots (default: <output>/trace-html)",
-    )
-    parser.add_argument(
+    add("--trace-html-dir", help="Directory for HTML snapshots (default: <output>/trace-html)")
+    add(
         "--trace-html-max-chars",
         type=int,
         default=2_000_000,
         help="Maximum characters per HTML snapshot file (default: 2000000)",
     )
-    parser.add_argument(
+    add(
         "--enable-core",
         action="store_true",
         help="Enable CORE source lookups (disabled by default to avoid rate-limit slowdown)",
     )
-    parser.add_argument(
-        "--disable-core",
-        action="store_true",
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
+    add("--disable-core", action="store_true", help=argparse.SUPPRESS)
+    add(
         "--fast-fail",
         dest="fast_fail",
         action="store_true",
         default=True,
-        help=(
-            "Enable fast-fail profile (default): skip expensive bypass/recovery on permanent "
-            "failures for better throughput"
-        ),
+        help="Enable fast-fail profile (default): skip expensive bypass/recovery on permanent failures for better throughput",
     )
-    parser.add_argument(
+    add(
         "--no-fast-fail",
         dest="fast_fail",
         action="store_false",
         help="Disable fast-fail profile and allow slower but more aggressive recovery behavior",
     )
-    parser.add_argument(
+    add(
         "--download-deadline",
         type=float,
         help="Hard per-attempt download deadline in seconds (overrides auto profile)",
     )
-    parser.add_argument(
+    add(
         "--academic-only",
         dest="academic_only",
         action="store_true",
         default=True,
         help="Filter out obvious non-academic URLs before downloading (default)",
     )
-    parser.add_argument(
+    add(
         "--no-academic-only",
         dest="academic_only",
         action="store_false",
         help="Disable academic-only filtering and process all input URLs",
     )
-    parser.add_argument("--email", help="Email for Unpaywall API (saves to config file)")
-    parser.add_argument(
+    add("--email", help="Email for Unpaywall API (saves to config file)")
+    add(
         "--resume",
         action="store_true",
         help="Reuse previously downloaded, verified PDFs from this output directory",
     )
-    parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose logging")
-    parser.add_argument("--version", action="version", version=f"scihub-cli v{__version__}")
+    add("-v", "--verbose", action="store_true", help="Enable verbose logging")
+    add("--version", action="version", version=f"scihub-cli v{__version__}")
 
     args = parser.parse_args()
 

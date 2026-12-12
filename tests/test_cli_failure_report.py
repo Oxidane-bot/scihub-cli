@@ -131,6 +131,16 @@ def test_failure_report_does_not_replace_existing_report_on_write_error(
     assert list(tmp_path.glob("tmp*")) == []
 
 
+def test_failure_report_omits_non_json_metadata(tmp_path: Path):
+    report_path = _write_failure_report(
+        [_build_result("10.1/non-json", False, metadata={"private": object()})],
+        str(tmp_path),
+    )
+
+    payload = json.loads(Path(report_path).read_text(encoding="utf-8"))
+    assert "metadata" not in payload["results"][0]
+
+
 def test_client_import_does_not_load_html_parser_until_needed():
     check = subprocess.run(
         [

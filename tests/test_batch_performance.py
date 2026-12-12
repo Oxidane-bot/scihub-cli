@@ -89,6 +89,47 @@ def test_parallel_batch_results_keep_input_order(tmp_path: Path):
     assert [result.identifier for result in results] == identifiers
 
 
+def test_batch_clone_does_not_mutate_base_result_or_share_results(tmp_path: Path):
+    identifier = "10.1000/clone-check"
+    input_file = tmp_path / "clone.txt"
+    input_file.write_text((identifier + "\n") * 2, encoding="utf-8")
+    client = SciHubClient(
+        output_dir=str(tmp_path / "out"),
+        source_manager=SourceManager(sources=[], enable_year_routing=False),
+    )
+    base = DownloadResult(identifier="base", normalized_identifier="base", success=True)
+    client.download_paper = lambda *_args, **_kwargs: base  # type: ignore[method-assign]
+
+    results = client.download_from_file(str(input_file), parallel=1)
+
+    assert base.identifier == "base"
+    assert [result.identifier for result in results] == [identifier, identifier]
+    assert results[0] is not base and results[1] is not base and results[0] is not results[1]
+    results[0].error = "changed"
+    assert results[1].error is None and base.error is None
+
+
+def test_batch_clone_falls_back_for_extended_result_attributes(tmp_path: Path):
+    identifier = "10.1000/extended-clone-check"
+    input_file = tmp_path / "extended-clone.txt"
+    input_file.write_text((identifier + "\n") * 2, encoding="utf-8")
+    client = SciHubClient(
+        output_dir=str(tmp_path / "out"),
+        source_manager=SourceManager(sources=[], enable_year_routing=False),
+    )
+    marker = object()
+    base = DownloadResult(identifier="base", normalized_identifier="base", success=True)
+    base.custom_marker = marker
+    client.download_paper = lambda *_args, **_kwargs: base  # type: ignore[method-assign]
+
+    result = client.download_from_file(str(input_file), parallel=1)[0]
+
+    assert result is not base
+    assert result.identifier == identifier
+    assert result.custom_marker is marker
+    assert base.identifier == "base"
+
+
 def test_parallel_batch_bounds_submitted_downloads(tmp_path: Path, monkeypatch):
     import concurrent.futures
 

@@ -5,221 +5,78 @@ Resolve DOIs to open repository links through the OpenAIRE Graph API.
 from __future__ import annotations
 
 import re
-import time
 from typing import Any
-from urllib.parse import unquote, urlparse
 
-import requests
-from requests.adapters import HTTPAdapter
-
-from ..core.pdf_link_extractor import derive_publisher_pdf_candidates, should_try_html_landing
 from ..utils.logging import get_logger
-from ..utils.retry import (
-    APIRetryConfig,
-    PermanentError,
-    RetryableError,
-)
-from .base import PaperSource
-from .source_helpers import (
-    FAST_FAIL_SKIP_PDF_HOSTS,
-    fetch_cached_metadata,
-    should_skip_fast_fail_pdf,
-)
+from ..utils.retry import PermanentError
+from .api_source_base import MetadataAPISource
+from .source_helpers import http_url_host, looks_like_repository_pdf_url, normalize_doi
 
 logger = get_logger(__name__)
 
 
-class OpenAireSource(PaperSource):
+class OpenAireSource(MetadataAPISource):
     """OpenAIRE open-access source."""
 
-    _RATE_LIMIT_COOLDOWN_SECONDS = 120
-
-    _FAST_FAIL_SKIP_PDF_HOSTS = FAST_FAIL_SKIP_PDF_HOSTS
+    _PDFFT_MARKER = "/pdfft"
 
     def __init__(self, timeout: int = 30, *, fast_fail: bool = False):
-        self.fast_fail = fast_fail
-        self.timeout = min(timeout, 5) if fast_fail else timeout
+        self._configure_api_client(timeout, fast_fail, "scihub-cli/1.0 (OpenAIRE OA lookup)")
         self.base_url = "https://api.openaire.eu/graph/v2/researchProducts"
-        self.session = requests.Session()
-        self.session.trust_env = False
-        self.session.headers.update({"User-Agent": "scihub-cli/1.0 (OpenAIRE OA lookup)"})
-        adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
-        self.session.mount("https://", adapter)
-        self.session.mount("http://", adapter)
-
-        self._metadata_cache: dict[str, dict[str, Any] | None] = {}
-        self._rate_limited_until: float | None = None
-        self.retry_config = APIRetryConfig()
-        if self.fast_fail:
-            self.retry_config.max_attempts = 2
-            self.retry_config.base_delay = 0.0
-            self.retry_config.max_delay = 0.0
 
     @property
     def name(self) -> str:
         return "OpenAIRE"
 
-    def can_handle(self, doi: str) -> bool:
-        return doi.startswith("10.")
-
-    def get_metadata(self, doi: str) -> dict[str, Any] | None:
-        return self._fetch_metadata(doi)
-
-    def get_pdf_url(self, doi: str) -> str | None:
-        metadata = self._fetch_metadata(doi)
-        if not metadata:
-            return None
-        pdf_url = metadata.get("pdf_url")
-        if not pdf_url:
-            logger.debug(f"[OpenAIRE] No PDF URL available for {doi}")
-            return None
-        if self._should_skip_pdf_url(pdf_url):
-            logger.info(f"[OpenAIRE] Fast-fail skip challenge-heavy PDF URL: {pdf_url}")
-            return None
-        logger.info(f"[OpenAIRE] Found OA paper: {doi}")
-        logger.debug(f"[OpenAIRE] PDF URL: {pdf_url}")
-        return pdf_url
-
-    def _is_rate_limited(self) -> bool:
-        if self._rate_limited_until is None:
-            return False
-        return time.monotonic() < self._rate_limited_until
-
-    def _fetch_metadata(self, doi: str) -> dict[str, Any] | None:
-        def rate_limited() -> bool:
-            if not self._is_rate_limited():
-                return False
-            cooldown = (
-                self._rate_limited_until - time.monotonic() if self._rate_limited_until else 0
-            )
-            logger.info(
-                "[OpenAIRE] Skipping API due to recent rate limit (cooldown %.0fs)",
-                cooldown,
-            )
-            return True
-
-        return fetch_cached_metadata(
-            self._metadata_cache,
-            doi,
-            lambda: self._fetch_from_api(doi),
-            self.retry_config,
-            f"OpenAIRE API for {doi}",
-            logger=logger,
-            skip_fetch=rate_limited,
-        )
-
     def _fetch_from_api(self, doi: str) -> dict[str, Any] | None:
         try:
-            params = {"pid": doi}
-            response = self.session.get(self.base_url, params=params, timeout=self.timeout)
+            data = (
+                self._request_json(self.base_url, doi, {"pid": doi}, cooldown_on_fast_fail=True)
+                or {}
+            )
+            results = self._search_results(data, doi)
+            exact = [
+                result
+                for result in results
+                if isinstance(result, dict)
+                and self._metadata_matches_doi(result.get("metadata"), doi)
+            ]
+            ordered = exact + [result for result in results if result not in exact]
 
-            if response.status_code == 200:
-                data = response.json() or {}
-                results = self._search_results(data, doi)
-                if not results:
-                    raise PermanentError("DOI not found")
+            for result in ordered:
+                metadata = result.get("metadata") if isinstance(result, dict) else None
+                if not isinstance(metadata, dict):
+                    continue
+                ranked = self._extract_ranked_url_records(metadata, doi=doi)
+                if not ranked:
+                    continue
+                is_oa = any(is_open for _url, _rank, is_open in ranked)
 
-                # OpenAIRE returns a deduplicated work with many related PIDs
-                # and repository instances.  Prefer the result that actually
-                # carries the requested DOI before considering related records;
-                # otherwise a neighboring PID can win merely because it was
-                # serialized first.
-                matching_results = [
-                    result
-                    for result in results
-                    if isinstance(result, dict)
-                    and self._metadata_matches_doi(result.get("metadata"), doi)
-                ]
-                ordered_results = matching_results + [
-                    result for result in results if result not in matching_results
-                ]
-
-                for result in ordered_results:
-                    metadata = result.get("metadata") if isinstance(result, dict) else None
-                    if not isinstance(metadata, dict):
-                        continue
-
-                    ranked_url_records = self._extract_ranked_url_records(metadata, doi=doi)
-                    has_open_url = any(is_open for _url, _rank, is_open in ranked_url_records)
-                    if not ranked_url_records:
-                        continue
-
-                    pdf_url = None
-                    # Keep exact-PID candidates together.  A related record's
-                    # PDF must not win just because it looks more directly
-                    # downloadable than the exact record's landing page.
-                    for match_rank in sorted(
-                        {rank for _url, rank, _is_open in ranked_url_records}, reverse=True
-                    ):
-                        rank_urls = [
-                            url for url, rank, _is_open in ranked_url_records if rank == match_rank
-                        ]
-                        landing_candidates: list[str] = []
-                        for url in rank_urls:
-                            if self._should_skip_pdf_url(url):
-                                continue
-                            if self._looks_like_pdf_url(url):
-                                pdf_url = url
-                                break
-                            landing_candidates.append(url)
-
-                        if pdf_url:
-                            break
-
-                        derived = self._derive_pdf_from_landing_urls(landing_candidates)
-                        if derived:
-                            if self._should_skip_pdf_url(derived):
-                                logger.info(
-                                    "[OpenAIRE] Fast-fail skip derived PDF candidate: %s",
-                                    derived,
-                                )
-                            else:
-                                pdf_url = derived
-
-                        if not pdf_url:
-                            for landing in landing_candidates:
-                                if should_try_html_landing(landing):
-                                    pdf_url = landing
-                                    break
-
-                        if pdf_url:
-                            break
-
+                for rank in sorted({rank for _url, rank, _open in ranked}, reverse=True):
+                    urls = [
+                        url
+                        for url, item_rank, _open in ranked
+                        if item_rank == rank and not self._should_skip_pdf_url(url)
+                    ]
+                    pdf_url = next((url for url in urls if self._looks_like_pdf_url(url)), None)
+                    if not pdf_url:
+                        pdf_url = self._landing_fallback(urls)
                     if pdf_url:
                         title, year = self._extract_selected_metadata(
-                            metadata, doi=doi, match_rank=match_rank
+                            metadata, doi=doi, match_rank=rank
                         )
                         return {
-                            "title": title or "",
+                            "title": title,
                             "year": year,
                             "journal": "",
-                            "is_oa": has_open_url,
+                            "is_oa": is_oa,
                             "pdf_url": pdf_url,
                             "source": "OpenAIRE",
                         }
-
-                raise PermanentError("No OA URL found")
-
-            if response.status_code == 404:
-                raise PermanentError("DOI not found")
-            if response.status_code == 429:
-                if self.fast_fail:
-                    self._rate_limited_until = time.monotonic() + self._RATE_LIMIT_COOLDOWN_SECONDS
-                    raise PermanentError("Rate limited")
-                raise RetryableError("Rate limited")
-            if response.status_code in (401, 403):
-                raise PermanentError(f"Access denied ({response.status_code})")
-            if response.status_code >= 500:
-                raise RetryableError(f"Server error {response.status_code}")
-
-            raise PermanentError(f"Unexpected status {response.status_code}")
-
-        except requests.Timeout as e:
-            raise RetryableError("Request timeout") from e
-        except requests.RequestException as e:
-            raise RetryableError(f"Request error: {e}") from e
-        except (KeyError, ValueError, TypeError) as e:
-            raise PermanentError(f"Parse error: {e}") from e
+            raise PermanentError("No OA URL found")
+        except (KeyError, ValueError, TypeError) as error:
+            logger.warning("[OpenAIRE] Error parsing response for %s: %s", doi, error)
+            raise PermanentError(f"Parse error: {error}") from error
 
     @classmethod
     def _search_results(cls, data: dict, doi: str) -> list[dict]:
@@ -277,29 +134,21 @@ class OpenAireSource(PaperSource):
 
     @staticmethod
     def _ensure_list(value: Any) -> list[Any]:
-        if value is None:
-            return []
-        if isinstance(value, list):
-            return value
-        return [value]
+        return value if isinstance(value, list) else ([] if value is None else [value])
 
     @staticmethod
     def _extract_text_values(value: Any) -> list[str]:
-        if value is None:
-            return []
         if isinstance(value, str):
             return [value]
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return [str(value)]
         if isinstance(value, list):
-            values: list[str] = []
-            for item in value:
-                values.extend(OpenAireSource._extract_text_values(item))
-            return values
+            return [text for item in value for text in OpenAireSource._extract_text_values(item)]
         if isinstance(value, dict):
-            for key in ("$", "@value"):
-                if key in value and value.get(key) is not None:
-                    return [str(value.get(key))]
+            text = value.get("$")
+            if text is None:
+                text = value.get("@value")
+            return [str(text)] if text is not None else []
         return []
 
     def _extract_instance_urls(self, instance: dict[str, Any]) -> list[str]:
@@ -315,20 +164,7 @@ class OpenAireSource(PaperSource):
 
     @staticmethod
     def _is_http_url(url: str) -> bool:
-        """Return whether *url* is an absolute HTTP(S) URL.
-
-        OpenAIRE occasionally emits repository transport links such as
-        ``ftp://`` alongside browser-downloadable links.  They are not
-        candidates for the downloader, so reject them at extraction time.
-        """
-
-        if not isinstance(url, str) or not url.strip():
-            return False
-        try:
-            parsed = urlparse(url.strip())
-        except ValueError:
-            return False
-        return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+        return bool(http_url_host(url))
 
     def _extract_accessright(self, instance: dict[str, Any]) -> str:
         access = instance.get("accessright")
@@ -346,25 +182,7 @@ class OpenAireSource(PaperSource):
 
     @classmethod
     def _normalize_doi_for_match(cls, value: Any) -> str:
-        """Normalize a DOI/PID value for exact, case-insensitive matching."""
-
-        if value is None:
-            return ""
-        text = unquote(str(value)).strip()
-        if not text:
-            return ""
-        lowered = text.lower()
-        for prefix in (
-            "https://doi.org/",
-            "http://doi.org/",
-            "https://dx.doi.org/",
-            "http://dx.doi.org/",
-            "doi:",
-        ):
-            if lowered.startswith(prefix):
-                text = text[len(prefix) :].strip()
-                break
-        return text.rstrip(".,; ").lower()
+        return normalize_doi(value).rstrip(".,; ")
 
     @classmethod
     def _node_pid_values(cls, node: Any) -> list[str]:
@@ -386,119 +204,54 @@ class OpenAireSource(PaperSource):
         )
 
     @classmethod
-    def _metadata_matches_doi(cls, metadata: Any, doi: str) -> bool:
-        """Check top-level and child PID fields without treating URLs as PIDs."""
-
-        if not isinstance(metadata, dict):
-            return False
-        entity = metadata.get("oaf:entity") or {}
-        result = entity.get("oaf:result") or {}
-        if cls._node_matches_doi(result, doi):
-            return True
-        children = result.get("children") or {}
-        for child in cls._ensure_list(children.get("result")):
-            if cls._node_matches_doi(child, doi):
-                return True
-        for child in cls._ensure_list(children.get("instance")):
-            if cls._nested_node_matches_doi(child, doi):
-                return True
-        return False
+    def _metadata_nodes(cls, value: Any):
+        """Walk only bibliographic containers, never arbitrary URL payloads."""
+        stack = [value]
+        keys = ("metadata", "oaf:entity", "oaf:result", "children", "result", "instance")
+        while stack:
+            node = stack.pop()
+            if isinstance(node, list):
+                stack.extend(reversed(node))
+            elif isinstance(node, dict):
+                yield node
+                stack.extend(node[key] for key in reversed(keys) if key in node)
 
     @classmethod
-    def _nested_node_matches_doi(cls, node: Any, doi: str) -> bool:
-        """Find a DOI/PID on an instance wrapper and its nested instance."""
-
-        if not isinstance(node, dict):
-            return False
-        if cls._node_matches_doi(node, doi):
-            return True
-        for nested in cls._ensure_list(node.get("instance")):
-            if cls._nested_node_matches_doi(nested, doi):
-                return True
-        return False
+    def _metadata_matches_doi(cls, metadata: Any, doi: str) -> bool:
+        return any(cls._node_matches_doi(node, doi) for node in cls._metadata_nodes(metadata))
 
     def _iter_instance_records(
         self, metadata: dict[str, Any], *, doi: str | None = None
     ) -> list[tuple[dict[str, Any], int]]:
-        """Return ``(instance, match_rank)`` records from OpenAIRE's variants.
-
-        The API uses both a singular object and an array for ``instance`` and
-        ``webresource`` depending on the repository transformer.  The exact
-        DOI can live on a child result while its PDF URL is nested one level
-        deeper, so retain that association for candidate ranking.  A child
-        PID match (rank 2) is stronger than only matching the deduplicated
-        parent record (rank 1), which may list several related PIDs.
-        """
-
         entity = metadata.get("oaf:entity") or {}
         result = entity.get("oaf:result") or {}
-        parent_exact = self._node_matches_doi(result, doi or "")
+        target = doi or ""
+        parent_rank = 1 if self._node_matches_doi(result, target) else 0
         children = result.get("children") or {}
-        records: list[tuple[dict[str, Any], int]] = []
-
+        roots = []
         for child in self._ensure_list(children.get("result")):
-            if not isinstance(child, dict):
-                continue
-            child_match = self._node_matches_doi(child, doi or "")
-            match_rank = 2 if child_match else (1 if parent_exact else 0)
-            records.extend(
-                self._iter_nested_instance_records(
-                    child.get("instance"), doi=doi or "", inherited_rank=match_rank
-                )
-            )
+            if isinstance(child, dict):
+                rank = 2 if self._node_matches_doi(child, target) else parent_rank
+                roots.append((child.get("instance"), rank))
+        roots.extend((node, parent_rank) for node in self._ensure_list(children.get("instance")))
+        roots.append((result.get("instance"), parent_rank))
 
-        for instance in self._ensure_list(children.get("instance")):
-            records.extend(
-                self._iter_nested_instance_records(
-                    instance,
-                    doi=doi or "",
-                    inherited_rank=1 if parent_exact else 0,
-                )
-            )
-
-        # Some older responses put an instance directly on oaf:result.
-        records.extend(
-            self._iter_nested_instance_records(
-                result.get("instance"), doi=doi or "", inherited_rank=1 if parent_exact else 0
-            )
-        )
+        records: list[tuple[dict[str, Any], int]] = []
+        stack = list(reversed(roots))
+        while stack:
+            value, inherited_rank = stack.pop()
+            if isinstance(value, list):
+                stack.extend((item, inherited_rank) for item in reversed(value))
+            elif isinstance(value, dict):
+                rank = 2 if self._node_matches_doi(value, target) else inherited_rank
+                nested = value.get("instance")
+                if nested is None:
+                    records.append((value, rank))
+                else:
+                    if self._extract_instance_urls(value):
+                        records.append((value, rank))
+                    stack.append((nested, rank))
         return records
-
-    def _iter_nested_instance_records(
-        self, value: Any, *, doi: str, inherited_rank: int
-    ) -> list[tuple[dict[str, Any], int]]:
-        """Unwrap OpenAIRE's optional ``children.instance`` containers.
-
-        Depending on the transformer, ``children.instance`` can be an
-        instance object, a list of instances, or a wrapper whose own
-        ``instance`` member contains the real object(s).  PID fields on the
-        wrapper still identify the nested instance, so carry the strongest
-        match rank through the unwrap.
-        """
-
-        if isinstance(value, list):
-            records: list[tuple[dict[str, Any], int]] = []
-            for item in value:
-                records.extend(
-                    self._iter_nested_instance_records(item, doi=doi, inherited_rank=inherited_rank)
-                )
-            return records
-        if not isinstance(value, dict):
-            return []
-
-        match_rank = 2 if self._node_matches_doi(value, doi) else inherited_rank
-        nested = value.get("instance")
-        if nested is not None:
-            records: list[tuple[dict[str, Any], int]] = []
-            # Be tolerant of a transformer that puts URL fields on the
-            # wrapper as well as on its nested instance.
-            if self._extract_instance_urls(value):
-                records.append((value, match_rank))
-            records.extend(
-                self._iter_nested_instance_records(nested, doi=doi, inherited_rank=match_rank)
-            )
-            return records
-        return [(value, match_rank)]
 
     def _extract_ranked_url_records(
         self, metadata: dict[str, Any], *, doi: str | None = None
@@ -542,62 +295,22 @@ class OpenAireSource(PaperSource):
             for url, _match_rank, is_open in self._extract_ranked_url_records(metadata, doi=doi)
         ]
 
-    def _extract_urls(
-        self, metadata: dict[str, Any], *, doi: str | None = None
-    ) -> tuple[list[str], list[str]]:
-        """Return OA and non-OA URLs in the same ranked order as the fetcher."""
-
-        ranked = self._extract_ranked_urls(metadata, doi=doi)
-        open_urls = [url for url, is_open in ranked if is_open]
-        other_urls = [url for url, is_open in ranked if not is_open]
-        return open_urls, other_urls
-
     @classmethod
     def _iter_pid_matching_nodes(cls, value: Any, doi: str) -> list[dict[str, Any]]:
-        """Return descendant nodes carrying the requested PID.
-
-        OpenAIRE's deduplicated result can put the PID on a child result,
-        an ``instance`` wrapper, or the nested instance itself.  Only walk
-        metadata/result/instance containers here; web-resource payloads are
-        unrelated to bibliographic metadata and should not affect matching.
-        """
-
-        if isinstance(value, list):
-            nodes: list[dict[str, Any]] = []
-            for item in value:
-                nodes.extend(cls._iter_pid_matching_nodes(item, doi))
-            return nodes
-        if not isinstance(value, dict):
-            return []
-
         nodes: list[dict[str, Any]] = []
-        if cls._node_matches_doi(value, doi):
-            # Once an exact PID-bearing node is found, its bibliographic
-            # fields may live on a nested result/instance without repeating
-            # the PID.  Include that branch for field extraction.
-            nodes.append(value)
-            for key in ("metadata", "oaf:entity", "oaf:result", "result", "instance"):
-                nodes.extend(cls._iter_descendant_nodes(value.get(key)))
-            return nodes
-        for key in ("metadata", "oaf:entity", "oaf:result", "result", "instance"):
-            nodes.extend(cls._iter_pid_matching_nodes(value.get(key), doi))
-        return nodes
-
-    @classmethod
-    def _iter_descendant_nodes(cls, value: Any) -> list[dict[str, Any]]:
-        """Return metadata-bearing descendants under an exact PID branch."""
-
-        if isinstance(value, list):
-            nodes: list[dict[str, Any]] = []
-            for item in value:
-                nodes.extend(cls._iter_descendant_nodes(item))
-            return nodes
-        if not isinstance(value, dict):
-            return []
-
-        nodes = [value]
-        for key in ("metadata", "oaf:entity", "oaf:result", "result", "instance"):
-            nodes.extend(cls._iter_descendant_nodes(value.get(key)))
+        stack = [(value, False)]
+        keys = ("metadata", "oaf:entity", "oaf:result", "children", "result", "instance")
+        while stack:
+            current, in_exact_branch = stack.pop()
+            if isinstance(current, list):
+                stack.extend((item, in_exact_branch) for item in reversed(current))
+            elif isinstance(current, dict):
+                in_exact_branch |= cls._node_matches_doi(current, doi)
+                if in_exact_branch:
+                    nodes.append(current)
+                stack.extend(
+                    (current[key], in_exact_branch) for key in reversed(keys) if key in current
+                )
         return nodes
 
     @classmethod
@@ -639,17 +352,14 @@ class OpenAireSource(PaperSource):
         entity = metadata.get("oaf:entity") or {}
         result = entity.get("oaf:result") or {}
         children = result.get("children") or {}
-        matching_nodes: list[dict[str, Any]] = []
-        for key in ("result", "instance"):
-            matching_nodes.extend(self._iter_pid_matching_nodes(children.get(key), doi))
-
+        matching_nodes = self._iter_pid_matching_nodes(children, doi)
         exact_title = ""
         exact_year: int | None = None
         for node in matching_nodes:
-            if not exact_title:
-                exact_title = self._extract_title_from_node(node)
-            if exact_year is None:
-                exact_year = self._extract_year_from_node(node)
+            exact_title = exact_title or self._extract_title_from_node(node)
+            exact_year = (
+                exact_year if exact_year is not None else self._extract_year_from_node(node)
+            )
             if exact_title and exact_year is not None:
                 break
 
@@ -657,82 +367,18 @@ class OpenAireSource(PaperSource):
 
     @staticmethod
     def _extract_title(metadata: dict[str, Any]) -> str:
-        entity = metadata.get("oaf:entity") or {}
-        result = entity.get("oaf:result") or {}
-        for title in OpenAireSource._extract_text_values(result.get("title")):
-            if title.strip():
-                return title.strip()
-        return ""
+        result = (metadata.get("oaf:entity") or {}).get("oaf:result") or {}
+        return OpenAireSource._extract_title_from_node(result)
 
     @staticmethod
     def _extract_year(metadata: dict[str, Any]) -> int | None:
-        entity = metadata.get("oaf:entity") or {}
-        result = entity.get("oaf:result") or {}
-        date_value = result.get("dateofacceptance") or result.get("publicationDate")
-        for date_text in OpenAireSource._extract_text_values(date_value):
-            match = re.search(r"(19|20)\d{2}", date_text)
-            if match:
-                return int(match.group(0))
-        return None
-
-    def _should_skip_pdf_url(self, pdf_url: str) -> bool:
-        return should_skip_fast_fail_pdf(
-            pdf_url, self.fast_fail, self._FAST_FAIL_SKIP_PDF_HOSTS, pdfft_marker="/pdfft"
-        )
+        result = (metadata.get("oaf:entity") or {}).get("oaf:result") or {}
+        return OpenAireSource._extract_year_from_node(result)
 
     @staticmethod
     def _looks_like_pdf_url(url: str) -> bool:
-        if not url:
-            return False
-        url_lower = url.strip().lower()
-        if not OpenAireSource._is_http_url(url_lower):
-            return False
-        if url_lower.endswith(".pdf"):
-            return True
-        parsed = urlparse(url_lower)
-        path = parsed.path or ""
-        query = parsed.query or ""
-        if path.endswith(".pdf") or ".pdf" in path:
-            return True
-        landing_patterns = [
-            "/doi.org/",
-            "/abstract",
-            "/article/",
-            "/stable/",
-            "researchgate",
-        ]
-        # These are known full-text endpoints whose URLs often do not end in
-        # .pdf (for example PLOS's ``article/file?...type=printable`` and
-        # OSTI's redirecting ``servlets/purl`` endpoint).
-        if "/article/file" in path or "/servlets/purl/" in path:
-            return True
-        if any(pattern in url_lower for pattern in landing_patterns):
-            return False
-        pdf_patterns = [
-            "/pdf",
-            "download",
-            "content/pdf",
-            "/article-pdf/",
-            "/pdfviewer/",
-            "viewer/pdf",
-        ]
-        if any(pattern in url_lower for pattern in pdf_patterns):
-            return True
-        return any(token in query for token in ("format=pdf", "type=printable", "filetype=pdf"))
-
-    @staticmethod
-    def _derive_pdf_from_landing_url(landing_url: str | None) -> str | None:
-        if not landing_url:
-            return None
-        candidates = derive_publisher_pdf_candidates(landing_url)
-        if candidates:
-            return candidates[0]
-        return None
-
-    @classmethod
-    def _derive_pdf_from_landing_urls(cls, landing_urls: list[str]) -> str | None:
-        for url in landing_urls:
-            derived = cls._derive_pdf_from_landing_url(url)
-            if derived:
-                return derived
-        return None
+        return looks_like_repository_pdf_url(
+            url,
+            path_markers=(".pdf", "/article/file", "/servlets/purl/"),
+            query_markers=("format=pdf", "type=printable", "filetype=pdf"),
+        )

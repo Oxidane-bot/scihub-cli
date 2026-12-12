@@ -449,6 +449,10 @@ The tool automatically adapts HTTP headers for different publishers:
 
 ## Coverage and Success Rates
 
+OpenAlex and Unpaywall can each return up to two extra PDF links from distinct
+open repositories. The client tries the primary links first and skips duplicate
+URLs. If a provider reports a different DOI, the client discards that response.
+
 The [sample list](docs/sample_oa_identifiers.txt) includes 28 inputs and retains unresolved cases.
 Check `download-report.json` in the output directory when a run has failures. Results vary
 with the identifier, publication date, OA availability, provider rate limits,

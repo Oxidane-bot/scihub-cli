@@ -382,3 +382,10 @@ def test_graph_api_inherits_only_unambiguous_work_doi():
         assert source.get_pdf_url("10.1000/target") == "https://repo.example/target.pdf"
     work["pids"].append({"scheme": "doi", "value": "10.1000/other"})
     assert source._search_results({"results": [work]}, "10.1000/target") == []
+
+
+def test_openaire_matches_citation_doi_and_distinguishes_paths_from_queries():
+    source = OpenAireSource()
+    assert source._node_matches_doi({"pid": "doi: 10.1234/ITEM."}, "10.1234/item")
+    assert source._looks_like_pdf_url("https://repo.example/files/item.pdf?version=2")
+    assert not source._looks_like_pdf_url("https://repo.example/abstract/item?format=pdf")

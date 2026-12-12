@@ -11,28 +11,18 @@ from typing import Any
 from urllib.parse import urlparse
 
 import requests
-from requests.adapters import HTTPAdapter
 
 from ..core.doi_processor import DOIProcessor
 from ..utils.logging import get_logger
-from ..utils.retry import (
-    APIRetryConfig,
-    PermanentError,
-    RetryableError,
-    parse_retry_after,
-)
-from .base import PaperSource
+from ..utils.retry import PermanentError, RetryableError, parse_retry_after
+from .api_source_base import MetadataAPISource
 from .europe_pmc_common import EuropePMCHostThrottle
-from .source_helpers import (
-    FAST_FAIL_SKIP_PDF_HOSTS,
-    fetch_cached_metadata,
-    should_skip_fast_fail_pdf,
-)
+from .source_helpers import FAST_FAIL_SKIP_PDF_HOSTS
 
 logger = get_logger(__name__)
 
 
-class EuropePMCSource(PaperSource):
+class EuropePMCSource(MetadataAPISource):
     """Europe PMC open-access source."""
 
     _source_name = "Europe PMC"
@@ -41,23 +31,10 @@ class EuropePMCSource(PaperSource):
     _FAST_FAIL_SKIP_PDF_HOSTS = FAST_FAIL_SKIP_PDF_HOSTS
 
     def __init__(self, timeout: int = 30, *, fast_fail: bool = False):
-        self.fast_fail = fast_fail
-        self.timeout = min(timeout, 5) if fast_fail else timeout
         self.base_url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
-        self.session = requests.Session()
-        self.session.trust_env = False
-        self.session.headers.update({"User-Agent": "scihub-cli/1.0 (Europe PMC OA lookup)"})
-        adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
-        self.session.mount("https://", adapter)
-        self.session.mount("http://", adapter)
-
-        self._metadata_cache: dict[str, dict[str, Any] | None] = {}
-
-        self.retry_config = APIRetryConfig()
-        if self.fast_fail:
-            self.retry_config.max_attempts = 2
-            self.retry_config.base_delay = 0.0
-            self.retry_config.max_delay = 0.0
+        self._configure_api_client(timeout, fast_fail, "scihub-cli/1.0 (Europe PMC OA lookup)")
+        # Keep the existing module logger for both source variants.
+        self._metadata_logger = logger
 
     @property
     def name(self) -> str:
@@ -85,22 +62,6 @@ class EuropePMCSource(PaperSource):
             logger.debug(f"[{self.name}] PDF URL: {pdf_url}")
             return pdf_url
         return None
-
-    def _should_skip_pdf_url(self, pdf_url: str) -> bool:
-        return should_skip_fast_fail_pdf(pdf_url, self.fast_fail, self._FAST_FAIL_SKIP_PDF_HOSTS)
-
-    def get_metadata(self, doi: str) -> dict[str, Any] | None:
-        return self._fetch_metadata(doi)
-
-    def _fetch_metadata(self, doi: str) -> dict[str, Any] | None:
-        return fetch_cached_metadata(
-            self._metadata_cache,
-            doi,
-            lambda: self._fetch_from_api(doi),
-            self.retry_config,
-            f"{self.name} API for {doi}",
-            logger=logger,
-        )
 
     def _fetch_from_api(self, doi: str) -> dict[str, Any] | None:
         try:

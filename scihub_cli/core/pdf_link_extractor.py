@@ -120,7 +120,10 @@ def extract_ranked_pdf_candidates(html: str, base_url: str) -> list[tuple[int, s
 
     from selectolax.lexbor import LexborHTMLParser
 
-    soup = LexborHTMLParser(html)
+    return _rank_pdf_candidates(html, base_url, LexborHTMLParser(html))
+
+
+def _rank_pdf_candidates(html: str, base_url: str, parsed_html: Any) -> list[tuple[int, str]]:
     html_unescaped = unescape(html)
     scored: dict[str, int] = {}
 
@@ -141,7 +144,7 @@ def extract_ranked_pdf_candidates(html: str, base_url: str) -> list[tuple[int, s
             scored[cleaned] = score
 
     # 1) High-signal citation meta tags
-    for meta in soup.css("meta[name]"):
+    for meta in parsed_html.css("meta[name]"):
         if not re.search(r"citation_pdf_url", meta.attributes.get("name") or "", re.I):
             continue
         content = (meta.attributes.get("content") or "").strip()
@@ -149,7 +152,7 @@ def extract_ranked_pdf_candidates(html: str, base_url: str) -> list[tuple[int, s
             _add(content, 1200)
 
     # 2) <link type="application/pdf">
-    for link in soup.css("link[href]"):
+    for link in parsed_html.css("link[href]"):
         href = (link.attributes.get("href") or "").strip()
         if not href:
             continue
@@ -161,14 +164,14 @@ def extract_ranked_pdf_candidates(html: str, base_url: str) -> list[tuple[int, s
 
     # 3) Embedded viewers
     for tag_name, attr in (("iframe", "src"), ("embed", "src"), ("object", "data")):
-        for tag in soup.css(tag_name):
+        for tag in parsed_html.css(tag_name):
             src = (tag.attributes.get(attr) or "").strip()
             if not src:
                 continue
             _add(src, _score_url(src) + 300)
 
     # 4) Anchor links
-    for a in soup.css("a[href]"):
+    for a in parsed_html.css("a[href]"):
         href = (a.attributes.get("href") or "").strip()
         if not href:
             continue
@@ -183,14 +186,15 @@ def extract_ranked_pdf_candidates(html: str, base_url: str) -> list[tuple[int, s
         _add(href, score)
 
     # 5) Raw URL-like tokens in HTML source
-    for raw_blob in (html, html_unescaped):
+    raw_blobs = (html,) if html == html_unescaped else (html, html_unescaped)
+    for raw_blob in raw_blobs:
         for pattern in _RAW_URL_PATTERNS:
             for match in pattern.findall(raw_blob):
                 token = match[0] if isinstance(match, tuple) else match
                 _add(token, _score_url(token))
 
     # 5.5) URL-like values hidden in inline script assignments
-    for raw_blob in (html, html_unescaped):
+    for raw_blob in raw_blobs:
         for token in _SCRIPT_PDF_URL_PATTERN.findall(raw_blob):
             _add(token, _score_url(token) + 120)
 
@@ -199,11 +203,11 @@ def extract_ranked_pdf_candidates(html: str, base_url: str) -> list[tuple[int, s
         _add(token, _score_url(token) + 250)
 
     # 7) DSpace angular state JSON payload
-    for token in _extract_dspace_candidates(soup):
+    for token in _extract_dspace_candidates(parsed_html):
         _add(token, _score_url(token))
 
     # 8) Drupal settings JSON payload
-    for token, score in _extract_drupal_candidates(soup):
+    for token, score in _extract_drupal_candidates(parsed_html):
         _add(token, score)
 
     # 9) Publisher-specific URL derivations from known article URL patterns
@@ -641,13 +645,11 @@ def _normalize_mdpi_article_path(path: str, query: str) -> str | None:
 
 def _extract_dspace_candidates(soup: Any) -> list[str]:
     out: list[str] = []
-    scripts = [
-        node
-        for node in soup.css("script[id][type]")
-        if re.search(r"dspace-angular-state", node.attributes.get("id", ""), re.I)
-        and re.search("json", node.attributes.get("type", ""), re.I)
-    ]
-    for script in scripts:
+    for script in soup.css("script[id][type]"):
+        if not re.search(r"dspace-angular-state", script.attributes.get("id", ""), re.I):
+            continue
+        if not re.search("json", script.attributes.get("type", ""), re.I):
+            continue
         payload = (script.text() or "").strip()
         if not payload:
             continue
@@ -727,17 +729,17 @@ def _extract_drupal_candidates(soup: Any) -> list[tuple[str, int]]:
     return out
 
 
-def _iter_json_strings(data: Any, *, limit: int) -> list[str]:
+def _iter_json_strings(data: Any, *, limit: int):
     """
     Iterate string values in JSON-like nested structures with a hard limit.
     """
-    out: list[str] = []
     stack: list[Any] = [data]
-
-    while stack and len(out) < limit:
+    yielded = 0
+    while stack and yielded < limit:
         node = stack.pop()
         if isinstance(node, str):
-            out.append(node)
+            yield node
+            yielded += 1
             continue
         if isinstance(node, dict):
             stack.extend(node.values())
@@ -748,5 +750,3 @@ def _iter_json_strings(data: Any, *, limit: int) -> list[str]:
         if isinstance(node, tuple):
             stack.extend(node)
             continue
-
-    return out

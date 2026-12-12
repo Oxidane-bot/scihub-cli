@@ -7,7 +7,7 @@ from urllib.parse import urljoin, urlparse
 
 from ..utils.logging import get_logger
 from .challenge_detection import is_challenge_url, is_self_reference_url
-from .pdf_link_extractor import extract_ranked_pdf_candidates
+from .pdf_link_extractor import _rank_pdf_candidates
 
 logger = get_logger(__name__)
 
@@ -51,7 +51,7 @@ class ContentParser:
 
         # Fallback to generic high-confidence PDF extraction for JS-heavy pages.
         # Keep a high threshold so challenge/tracker tokens are ignored.
-        for score, candidate in extract_ranked_pdf_candidates(html_content, base_mirror):
+        for score, candidate in _rank_pdf_candidates(html_content, base_mirror, soup):
             lowered = candidate.lower()
             if score < self._FALLBACK_MIN_SCORE:
                 continue

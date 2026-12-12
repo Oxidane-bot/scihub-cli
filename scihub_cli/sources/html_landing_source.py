@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from urllib.parse import parse_qs, urlparse, urlunparse
 
+from ..config.domains import ACADEMIC_HOST_MARKERS as _ACADEMIC_HOSTS
+from ..config.domains import NON_ACADEMIC_HOST_MARKERS as _NON_ACADEMIC_HOSTS
 from ..core.downloader import FileDownloader
 from ..core.pdf_link_extractor import derive_publisher_pdf_candidates, extract_ranked_pdf_candidates
 from ..utils.logging import get_logger
@@ -67,97 +69,17 @@ class HTMLLandingSource(PaperSource):
         "university",
         "institute",
     )
-    _ACADEMIC_HOST_MARKERS = (
-        "arxiv.org",
-        "ncbi.nlm.nih.gov",
-        "pmc.ncbi.nlm.nih.gov",
-        "sciencedirect.com",
-        "springer.com",
-        "nature.com",
-        "wiley.com",
-        "onlinelibrary.wiley.com",
-        "tandfonline.com",
-        "sagepub.com",
-        "mdpi.com",
-        "ieeexplore.ieee.org",
-        "acm.org",
-        "jstor.org",
-        "scielo.org",
-        "researchgate.net",
-        "semanticscholar.org",
-        "doaj.org",
-        "hindawi.com",
-        "frontiersin.org",
-        "doi.org",
-        "dx.doi.org",
-        "ieee.org",
-        "sdewes.org",
-        "ideas.repec.org",
-        "asme.org",
-        "intechopen.com",
-        "dergipark.org.tr",
-        "iaea.org",
-        "ugent.be",
-        "ceon.rs",
-        "scirp.org",
-        "ssrn.com",
+    # Reuse downloader-wide classifications while keeping the landing-source scope.
+    _ACADEMIC_HOST_MARKERS = tuple(
+        host
+        for host in _ACADEMIC_HOSTS
+        if host
+        not in {"energy.gov", "europepmc.org", "hal.science", "link.springer.com", "zenodo.org"}
     )
-    _NON_ACADEMIC_HOST_MARKERS = (
-        "tiktok.com",
-        "instagram.com",
-        "facebook.com",
-        "x.com",
-        "twitter.com",
-        "youtube.com",
-        "youtu.be",
-        "reddit.com",
-        "bbc.com",
-        "cnn.com",
-        "abcnews.com",
-        "consumerreports.org",
-        "creativebloq.com",
-        "medium.com",
-        "luxuryestate.com",
-        "campaignlive.com",
-        "campaignasia.com",
-        "healthline.com",
-        "hbr.org",
-        "carscoops.com",
-        "thisismoney.co.uk",
-        "topgear.com",
-        "tesla.com",
-        "jaguar.com",
-        "wikipedia.org",
-        "sky.com",
-        "investors.com",
-        "businessinsider.com",
-        "bloomberg.com",
-        "cnbc.com",
-        "fortune.com",
-        "britannica.com",
-        "merriam-webster.com",
-        "finance.yahoo.com",
-        "motortrend.com",
-        "creativeboom.com",
-        "365dm.com",
-        "x666.me",
-        "brandvm.com",
-        "cdotimes.com",
-        "nikkeibizruptors.com",
-        "globalspec.com",
-        "yahoo.com",
-        "imgix.net",
-        "academia-photos.com",
-        "jlaforums.com",
-        "avanzaagency.com",
-        "thesiliconreview.com",
-        "mediawatcher.ai",
-        "nielseniq.com",
-        "autocar.co.uk",
-        "forbes.com",
-        "reuters.com",
-        "euronews.com",
-        "slidesharecdn.com",
+    _NON_ACADEMIC_HOST_MARKERS = tuple(
+        host
+        for host in _NON_ACADEMIC_HOSTS
+        if host not in {"thestreet.com", "thetrailblazer.co.uk", "washingtonstand.com"}
     )
     _FAST_FAIL_NON_PAPER_PATH_RULES: tuple[tuple[str, str], ...] = (
         ("scholar.google.com", "/scholar"),
@@ -358,11 +280,10 @@ class HTMLLandingSource(PaperSource):
         return best
 
     def _extract_candidates_from_html(self, *, html: str, base_url: str) -> list[str]:
-        ranked_candidates = extract_ranked_pdf_candidates(html, base_url)
-        candidates = [url for score, url in ranked_candidates if score >= self._MIN_CANDIDATE_SCORE]
         candidates = [
             url
-            for url in candidates
+            for score, url in extract_ranked_pdf_candidates(html, base_url)
+            if score >= self._MIN_CANDIDATE_SCORE
             if not self._is_unhelpful_candidate_url(url)
             and not self._is_malformed_candidate_url(url)
         ]

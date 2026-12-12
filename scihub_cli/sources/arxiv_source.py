@@ -3,6 +3,7 @@ arXiv source implementation.
 """
 
 import re
+import xml.etree.ElementTree as ET
 
 import requests
 
@@ -12,9 +13,9 @@ from ..utils.retry import (
     APIRetryConfig,
     PermanentError,
     RetryableError,
-    retry_with_classification,
 )
 from .base import PaperSource
+from .source_helpers import fetch_cached_metadata
 
 logger = get_logger(__name__)
 
@@ -23,20 +24,11 @@ class ArxivSource(PaperSource):
     """arXiv preprint source."""
 
     def __init__(self, timeout: int = 30):
-        """
-        Initialize arXiv source.
-
-        Args:
-            timeout: Request timeout in seconds
-        """
         self.timeout = timeout
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": "scihub-cli/1.0"})
 
-        # Metadata caching
         self._metadata_cache: dict[str, dict | None] = {}
-
-        # Retry configuration for API calls
         self.retry_config = APIRetryConfig()
 
     @property
@@ -53,122 +45,60 @@ class ArxivSource(PaperSource):
         return f"https://arxiv.org/pdf/{arxiv_id}" if arxiv_id else None
 
     def get_metadata(self, identifier: str) -> dict[str, str] | None:
-        """
-        Get metadata from arXiv API.
-
-        Args:
-            identifier: The arXiv ID or identifier
-
-        Returns:
-            Dictionary with title, year, etc. or None
-        """
         arxiv_id = DOIProcessor.extract_arxiv_id(identifier)
         if not arxiv_id:
             return None
 
-        # Check cache first
-        if arxiv_id in self._metadata_cache:
-            logger.debug(f"[arXiv] Using cached metadata for {arxiv_id}")
-            return self._metadata_cache[arxiv_id]
-
-        # Fetch metadata from API
         logger.debug(f"[arXiv] Fetching metadata for {arxiv_id}")
-
-        def _attempt_fetch():
-            return self._fetch_from_api(arxiv_id)
-
-        try:
-            metadata = retry_with_classification(
-                _attempt_fetch, self.retry_config, f"arXiv API for {arxiv_id}"
-            )
-            # Cache result (even if None)
-            self._metadata_cache[arxiv_id] = metadata
-            return metadata
-        except PermanentError:
-            # Cache permanent failures too
-            self._metadata_cache[arxiv_id] = None
-            return None
-        except Exception:
-            # Don't cache transient failures that exhausted retries
-            return None
+        return fetch_cached_metadata(
+            self._metadata_cache,
+            arxiv_id,
+            lambda: self._fetch_from_api(arxiv_id),
+            self.retry_config,
+            f"arXiv API for {arxiv_id}",
+            logger=logger,
+        )
 
     def _fetch_from_api(self, arxiv_id: str) -> dict[str, str] | None:
-        """
-        Single API fetch attempt with error classification.
-
-        Args:
-            arxiv_id: The arXiv ID to look up
-
-        Returns:
-            Dictionary with metadata
-
-        Raises:
-            PermanentError: For 404 or invalid ID
-            RetryableError: For timeouts, rate limits, server errors
-        """
         try:
-            # arXiv API query
-            url = "https://export.arxiv.org/api/query"
-            params = {"id_list": arxiv_id, "max_results": 1}
-
-            response = self.session.get(url, params=params, timeout=self.timeout)
-
-            if response.status_code == 200:
-                # Parse Atom XML response
-                import xml.etree.ElementTree as ET
-
-                root = ET.fromstring(response.content)
-
-                # Namespace for Atom feed
-                ns = {"atom": "http://www.w3.org/2005/Atom"}
-
-                # Find the entry
-                entry = root.find("atom:entry", ns)
-                if entry is None:
-                    logger.debug(f"[arXiv] No entry found for {arxiv_id}")
-                    raise PermanentError("arXiv ID not found")
-
-                # Extract metadata
-                title_elem = entry.find("atom:title", ns)
-                published_elem = entry.find("atom:published", ns)
-
-                title = title_elem.text.strip() if title_elem is not None else ""
-                published = published_elem.text if published_elem is not None else ""
-
-                # Extract year from published date (format: YYYY-MM-DDTHH:MM:SSZ)
-                year = None
-                if published:
-                    year_match = re.match(r"(\d{4})", published)
-                    if year_match:
-                        year = int(year_match.group(1))
-
-                return {"title": title, "year": year, "source": "arXiv"}
-
-            elif response.status_code == 429:
-                logger.warning(f"[arXiv] Rate limited for {arxiv_id}")
-                raise RetryableError("Rate limited")
-
-            elif response.status_code >= 500:
-                logger.warning(f"[arXiv] Server error {response.status_code} for {arxiv_id}")
-                raise RetryableError(f"Server error {response.status_code}")
-
-            else:
-                logger.warning(f"[arXiv] API returned {response.status_code} for {arxiv_id}")
+            response = self.session.get(
+                "https://export.arxiv.org/api/query",
+                params={"id_list": arxiv_id, "max_results": 1},
+                timeout=self.timeout,
+            )
+            if response.status_code != 200:
+                if response.status_code == 429:
+                    logger.warning("[arXiv] Rate limited for %s", arxiv_id)
+                    raise RetryableError("Rate limited")
+                if response.status_code >= 500:
+                    logger.warning("[arXiv] Server error %s for %s", response.status_code, arxiv_id)
+                    raise RetryableError(f"Server error {response.status_code}")
+                logger.warning("[arXiv] API returned %s for %s", response.status_code, arxiv_id)
                 raise PermanentError(f"Unexpected status {response.status_code}")
 
-        except requests.Timeout as e:
-            logger.warning(f"[arXiv] Request timeout for {arxiv_id}")
-            raise RetryableError("Request timeout") from e
+            root = ET.fromstring(response.content)
+            ns = {"atom": "http://www.w3.org/2005/Atom"}
+            entry = root.find("atom:entry", ns)
+            if entry is None:
+                logger.debug("[arXiv] No entry found for %s", arxiv_id)
+                raise PermanentError("arXiv ID not found")
 
-        except requests.RequestException as e:
-            logger.warning(f"[arXiv] Request error for {arxiv_id}: {e}")
-            raise RetryableError(f"Request error: {e}") from e
-
+            title = entry.findtext("atom:title", default="", namespaces=ns).strip()
+            published = entry.findtext("atom:published", default="", namespaces=ns)
+            year_match = re.match(r"(\d{4})", published)
+            return {
+                "title": title,
+                "year": int(year_match.group(1)) if year_match else None,
+                "source": "arXiv",
+            }
+        except requests.Timeout as error:
+            logger.warning("[arXiv] Request timeout for %s", arxiv_id)
+            raise RetryableError("Request timeout") from error
+        except requests.RequestException as error:
+            logger.warning("[arXiv] Request error for %s: %s", arxiv_id, error)
+            raise RetryableError(f"Request error: {error}") from error
         except (RetryableError, PermanentError):
-            # Preserve the classification raised by the status-code or parser checks above.
-            # In particular, RetryableError must reach retry_with_classification unchanged.
             raise
-
-        except Exception as e:
-            logger.warning(f"[arXiv] Error parsing response for {arxiv_id}: {e}")
-            raise PermanentError(f"Parse error: {e}") from e
+        except Exception as error:
+            logger.warning("[arXiv] Error parsing response for %s: %s", arxiv_id, error)
+            raise PermanentError(f"Parse error: {error}") from error

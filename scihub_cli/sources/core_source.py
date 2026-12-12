@@ -128,19 +128,7 @@ class CORESource(PaperSource):
                         return None
 
                     best_pdf_url = self._select_best_pdf_url(work)
-                    links_download_urls = []
-                    links = work.get("links")
-                    if isinstance(links, list):
-                        for item in links:
-                            if not isinstance(item, dict):
-                                continue
-                            if item.get("type") != "download":
-                                continue
-                            url = item.get("url")
-                            if isinstance(url, str):
-                                normalized = self._normalize_candidate_url(url)
-                                if normalized:
-                                    links_download_urls.append(normalized)
+                    links_download_urls = self._download_links(work)
 
                     return {
                         "title": work.get("title", ""),
@@ -234,9 +222,8 @@ class CORESource(PaperSource):
             logger.info(f"[CORE] Found PDF for {doi}")
             logger.debug(f"[CORE] PDF URL: {pdf_url}")
             return pdf_url
-        else:
-            logger.debug(f"[CORE] No PDF URL available for {doi}")
-            return None
+        logger.debug(f"[CORE] No PDF URL available for {doi}")
+        return None
 
     def get_pdf_url_with_metadata(self, doi: str) -> tuple[str | None, dict | None]:
         """
@@ -277,16 +264,7 @@ class CORESource(PaperSource):
         if isinstance(download_url, str):
             candidates.append(self._normalize_candidate_url(download_url))
 
-        links = work.get("links")
-        if isinstance(links, list):
-            for item in links:
-                if not isinstance(item, dict):
-                    continue
-                if item.get("type") != "download":
-                    continue
-                link_url = item.get("url")
-                if isinstance(link_url, str):
-                    candidates.append(self._normalize_candidate_url(link_url))
+        candidates.extend(self._download_links(work))
 
         scored = sorted(
             (
@@ -299,35 +277,39 @@ class CORESource(PaperSource):
 
         # Prefer candidates that can be probed as likely-PDF endpoints.
         for score, candidate in scored:
-            if score <= 0:
-                continue
-            if self._probe_candidate_pdf(candidate):
+            if score > 0 and self._probe_candidate_pdf(candidate):
                 logger.debug(f"[CORE] Selected probed PDF candidate (score={score}): {candidate}")
                 return candidate
 
-        # Fallback: use scoring only when probe cannot confirm any candidate.
-        for score, candidate in scored:
-            if score <= 0:
-                continue
+        selected = next(((score, url) for score, url in scored if score > 0), None)
+        if selected:
+            score, candidate = selected
             logger.debug(f"[CORE] Selected candidate URL (score={score}): {candidate}")
             return candidate
-
         return None
+
+    @classmethod
+    def _download_links(cls, work: dict) -> list[str]:
+        links = work.get("links")
+        if not isinstance(links, list):
+            return []
+        return cls._dedupe_preserve_order(
+            [
+                url
+                for item in links
+                if isinstance(item, dict)
+                and item.get("type") == "download"
+                and (url := cls._normalize_candidate_url(item.get("url")))
+            ]
+        )
 
     @staticmethod
     def _dedupe_preserve_order(items: list[str]) -> list[str]:
-        seen = set()
-        out: list[str] = []
-        for item in items:
-            if item in seen:
-                continue
-            seen.add(item)
-            out.append(item)
-        return out
+        return list(dict.fromkeys(items))
 
     @staticmethod
     def _normalize_candidate_url(url: str) -> str:
-        return unescape((url or "").strip())
+        return unescape(url.strip()) if isinstance(url, str) else ""
 
     def _score_pdf_candidate(self, url: str) -> int:
         if not url:
