@@ -52,8 +52,7 @@ class PMCSource(PaperSource):
         article_url = self._normalize_article_url(cleaned, pmc_id)
         html, status = self._get_article_page(article_url)
         if html and status == 200:
-            pdf_url = self._extract_pdf_url_from_html(html, article_url, pmc_id)
-            metadata = self._extract_metadata_from_html(html)
+            pdf_url, metadata = self._parse_article_page(html, article_url, pmc_id)
             if metadata:
                 self._metadata_cache[pmc_id] = metadata
             if pdf_url:
@@ -170,63 +169,65 @@ class PMCSource(PaperSource):
 
     @staticmethod
     def _extract_pdf_url_from_html(html: str, base_url: str, pmc_id: str) -> str | None:
-        from bs4 import BeautifulSoup
+        return PMCSource._parse_article_page(html, base_url, pmc_id)[0]
 
-        soup = BeautifulSoup(html, "html.parser")
+    @classmethod
+    def _parse_article_page(
+        cls, html: str, base_url: str, pmc_id: str | None
+    ) -> tuple[str | None, dict[str, str] | None]:
+        """Extract DOI and PDF metadata from one lightweight HTML parse."""
+        from selectolax.lexbor import LexborHTMLParser
+
+        tree = LexborHTMLParser(html)
 
         # High-signal: citation_pdf_url meta tag
-        meta = soup.find("meta", attrs={"name": re.compile(r"citation_pdf_url", re.I)})
-        if meta and meta.get("content"):
-            return meta["content"].strip()
-
-        # Common PMC markup: link contains /pdf/ and PMC id
-        link_candidates: list[str] = []
-        for a in soup.find_all("a", href=True):
-            href = (a.get("href") or "").strip()
-            if not href:
+        pdf_url = None
+        doi = None
+        dc_doi = None
+        for meta in tree.css("meta"):
+            attrs = meta.attributes
+            name = attrs.get("name") or ""
+            content = (attrs.get("content") or "").strip()
+            if not content:
                 continue
-            href_lower = href.lower()
-            if "/pdf/" in href_lower or href_lower.endswith(".pdf"):
-                link_candidates.append(href)
+            if re.search(r"citation_pdf_url", name, re.I) and not pdf_url:
+                pdf_url = content
+            if re.search(r"citation_doi", name, re.I) and not doi:
+                doi = content
+            if (
+                re.search(r"dc.identifier", name, re.I)
+                and not dc_doi
+                and content.lower().startswith("doi:")
+            ):
+                dc_doi = content.split(":", 1)[1].strip()
 
-        # Prefer links that include the PMC id
-        for href in link_candidates:
-            absolute = urljoin(base_url, href)
-            absolute_lower = absolute.lower()
-            if pmc_id.lower() in absolute_lower and "/pdf" in absolute_lower:
-                return absolute
+        doi = doi or dc_doi
+        if not doi:
+            match = re.search(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b", html)
+            doi = match.group(0) if match else None
 
-        if link_candidates:
-            return urljoin(base_url, link_candidates[0])
+        # Prefer links that include the PMC id.
+        if pmc_id and not pdf_url:
+            first_candidate = None
+            for anchor in tree.css("a[href]"):
+                href = (anchor.attributes.get("href") or "").strip()
+                if not href or ("/pdf/" not in href.lower() and not href.lower().endswith(".pdf")):
+                    continue
+                if first_candidate is None:
+                    first_candidate = href
+                absolute = urljoin(base_url, href)
+                absolute_lower = absolute.lower()
+                if pmc_id.lower() in absolute_lower and "/pdf" in absolute_lower:
+                    pdf_url = absolute
+                    break
+            if not pdf_url and first_candidate:
+                pdf_url = urljoin(base_url, first_candidate)
 
-        return None
+        return pdf_url, ({"doi": doi} if doi else None)
 
     @classmethod
     def _extract_metadata_from_html(cls, html: str) -> dict[str, str] | None:
-        from bs4 import BeautifulSoup
-
-        soup = BeautifulSoup(html, "html.parser")
-        doi = None
-
-        meta = soup.find("meta", attrs={"name": re.compile(r"citation_doi", re.I)})
-        if meta and meta.get("content"):
-            doi = meta["content"].strip()
-
-        if not doi:
-            meta = soup.find("meta", attrs={"name": re.compile(r"dc.identifier", re.I)})
-            if meta and meta.get("content"):
-                content = meta["content"].strip()
-                if content.lower().startswith("doi:"):
-                    doi = content.split(":", 1)[1].strip()
-
-        if not doi:
-            match = re.search(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b", html)
-            if match:
-                doi = match.group(0)
-
-        if doi:
-            return {"doi": doi}
-        return None
+        return cls._parse_article_page(html, "", None)[1]
 
     @staticmethod
     def _fallback_pdf_urls(pmc_id: str) -> list[str]:

@@ -11,13 +11,13 @@ from __future__ import annotations
 import json
 import re
 from html import unescape
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
+
+from .challenge_detection import is_challenge_url, is_self_reference_url
 
 _SKIP_SCHEMES = ("mailto:", "javascript:", "data:", "tel:")
 
-if TYPE_CHECKING:
-    from bs4 import BeautifulSoup
 
 # Conservative regexes for extracting URL-like substrings from raw HTML.
 _RAW_URL_PATTERNS = (
@@ -118,16 +118,13 @@ def extract_ranked_pdf_candidates(html: str, base_url: str) -> list[tuple[int, s
     if not html:
         return []
 
-    from bs4 import BeautifulSoup
+    from selectolax.lexbor import LexborHTMLParser
 
-    soup = BeautifulSoup(html, "html.parser")
+    soup = LexborHTMLParser(html)
     html_unescaped = unescape(html)
     scored: dict[str, int] = {}
-    order: dict[str, int] = {}
-    order_counter = 0
 
     def _add(url: str, score: int) -> None:
-        nonlocal order_counter
         if score <= 0:
             return
         if _is_challenge_or_gate_url(url):
@@ -138,46 +135,47 @@ def extract_ranked_pdf_candidates(html: str, base_url: str) -> list[tuple[int, s
         normalized_host = urlparse(cleaned).netloc.lower()
         if any(marker in normalized_host for marker in _TRACKER_HOST_MARKERS):
             return
-        if cleaned not in order:
-            order[cleaned] = order_counter
-            order_counter += 1
+        if is_self_reference_url(cleaned, base_url):
+            return
         if score > scored.get(cleaned, -1):
             scored[cleaned] = score
 
     # 1) High-signal citation meta tags
-    for meta in soup.find_all("meta", attrs={"name": re.compile(r"citation_pdf_url", re.I)}):
-        content = (meta.get("content") or "").strip()
+    for meta in soup.css("meta[name]"):
+        if not re.search(r"citation_pdf_url", meta.attributes.get("name") or "", re.I):
+            continue
+        content = (meta.attributes.get("content") or "").strip()
         if content:
             _add(content, 1200)
 
     # 2) <link type="application/pdf">
-    for link in soup.find_all("link", href=True):
-        href = (link.get("href") or "").strip()
+    for link in soup.css("link[href]"):
+        href = (link.attributes.get("href") or "").strip()
         if not href:
             continue
         score = _score_url(href)
-        link_type = (link.get("type") or "").lower()
+        link_type = (link.attributes.get("type", "") or "").lower()
         if "pdf" in link_type:
             score += 900
         _add(href, score)
 
     # 3) Embedded viewers
     for tag_name, attr in (("iframe", "src"), ("embed", "src"), ("object", "data")):
-        for tag in soup.find_all(tag_name):
-            src = (tag.get(attr) or "").strip()
+        for tag in soup.css(tag_name):
+            src = (tag.attributes.get(attr) or "").strip()
             if not src:
                 continue
             _add(src, _score_url(src) + 300)
 
     # 4) Anchor links
-    for a in soup.find_all("a", href=True):
-        href = (a.get("href") or "").strip()
+    for a in soup.css("a[href]"):
+        href = (a.attributes.get("href") or "").strip()
         if not href:
             continue
         score = _score_url(href)
         if score <= 0:
             continue
-        text = (a.get_text(" ", strip=True) or "").lower()
+        text = (a.text(deep=True, separator=" ").strip() or "").lower()
         if "pdf" in text:
             score += 80
         if "download" in text or "下载" in text:
@@ -212,11 +210,12 @@ def extract_ranked_pdf_candidates(html: str, base_url: str) -> list[tuple[int, s
     for token, score in _extract_publisher_candidates(base_url, html_unescaped):
         _add(token, score)
 
-    ranked = sorted(
+    # Dict updates retain insertion order, so tied scores keep the first sighting.
+    return sorted(
         ((score, url) for url, score in scored.items()),
-        key=lambda item: (-item[0], order[item[1]]),
+        key=lambda item: item[0],
+        reverse=True,
     )
-    return ranked
 
 
 def extract_pdf_candidates(html: str, base_url: str, *, min_score: int = 1) -> list[str]:
@@ -326,7 +325,7 @@ def _score_url(url: str) -> int:
         score += 620
     if "/pdf/" in url_lower or "/pdf?" in url_lower:
         score += 650
-    if "pdf=render" in url_lower:
+    if re.search(r"[?&](?:format=pdf|pdf=render)(?:[&#]|$)", url_lower):
         score += 650
     if "/download/" in url_lower or "download" in url_lower:
         score += 550
@@ -459,7 +458,7 @@ def _extract_primary_inline_url(value: str) -> str | None:
 
 def _is_challenge_or_gate_url(url: str) -> bool:
     lowered = (url or "").lower()
-    return any(token in lowered for token in _NEGATIVE_GATE_TOKENS)
+    return any(token in lowered for token in _NEGATIVE_GATE_TOKENS) or is_challenge_url(url)
 
 
 def _decode_escaped_token(token: str) -> str:
@@ -640,14 +639,16 @@ def _normalize_mdpi_article_path(path: str, query: str) -> str | None:
     return raw_path
 
 
-def _extract_dspace_candidates(soup: BeautifulSoup) -> list[str]:
+def _extract_dspace_candidates(soup: Any) -> list[str]:
     out: list[str] = []
-    scripts = soup.find_all(
-        "script",
-        attrs={"id": re.compile(r"dspace-angular-state", re.I), "type": re.compile("json", re.I)},
-    )
+    scripts = [
+        node
+        for node in soup.css("script[id][type]")
+        if re.search(r"dspace-angular-state", node.attributes.get("id", ""), re.I)
+        and re.search("json", node.attributes.get("type", ""), re.I)
+    ]
     for script in scripts:
-        payload = (script.string or script.get_text() or "").strip()
+        payload = (script.text() or "").strip()
         if not payload:
             continue
         try:
@@ -688,10 +689,10 @@ def _dspace_bitstream_content_variant(value: str) -> str | None:
     return urlunparse(parsed._replace(path=new_path, query="", fragment=""))
 
 
-def _extract_drupal_candidates(soup: BeautifulSoup) -> list[tuple[str, int]]:
+def _extract_drupal_candidates(soup: Any) -> list[tuple[str, int]]:
     out: list[tuple[str, int]] = []
-    for script in soup.find_all("script", attrs={"data-drupal-selector": "drupal-settings-json"}):
-        payload = (script.string or script.get_text() or "").strip()
+    for script in soup.css('script[data-drupal-selector="drupal-settings-json"]'):
+        payload = (script.text() or "").strip()
         if not payload:
             continue
         try:

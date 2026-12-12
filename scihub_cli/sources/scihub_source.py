@@ -226,7 +226,7 @@ class SciHubSource(PaperSource):
             logger.warning(f"[Sci-Hub] Detected blocked mirror page for {mirror}")
             return None, True, True
 
-        download_url = self.parser.extract_download_url(html_content, mirror)
+        download_url = self._extract_download_url(html_content, mirror, scihub_url)
         if not download_url and can_fallback:
             logger.debug(f"[Sci-Hub] Extraction failed, trying fallback: {fallback_url}")
             html_content, status_code = self.downloader.get_page_content(
@@ -235,12 +235,18 @@ class SciHubSource(PaperSource):
                 force_challenge_bypass=allow_challenge_bypass,
             )
             if html_content and status_code == 200:
-                download_url = self.parser.extract_download_url(html_content, mirror)
+                download_url = self._extract_download_url(html_content, mirror, fallback_url)
 
         if download_url:
             return download_url, True, False
         logger.warning(f"[Sci-Hub] Could not extract download URL for {doi} via {mirror}")
         return None, True, False
+
+    def _extract_download_url(self, html: str, mirror: str, article_url: str) -> str | None:
+        if isinstance(self.parser, ContentParser):
+            return self.parser.extract_download_url(html, mirror, article_url=article_url)
+        # Keep compatibility with injected parser doubles that expose the original API.
+        return self.parser.extract_download_url(html, mirror)
 
     @staticmethod
     def _should_skip_fast_fail_for_low_confidence_doi(doi: str) -> bool:

@@ -75,13 +75,13 @@ class FileManager:
                 return generate_filename_from_metadata(metadata["title"], metadata["year"], doi)
             else:
                 # Fallback to simple title extraction
-                from bs4 import BeautifulSoup
+                from selectolax.lexbor import LexborHTMLParser
 
-                soup = BeautifulSoup(html_content, "html.parser")
-
-                title_elem = soup.find("title")
-                if title_elem and title_elem.text and "sci-hub" not in title_elem.text.lower():
-                    title = title_elem.text.strip()
+                soup = LexborHTMLParser(html_content)
+                title_elem = soup.css_first("title")
+                title_text = title_elem.text() if title_elem else ""
+                if title_text and "sci-hub" not in title_text.lower():
+                    title = title_text.strip()
                     filename = self._clean_filename(title[:50])
 
         return f"{filename}.pdf"

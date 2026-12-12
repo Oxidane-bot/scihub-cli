@@ -5,7 +5,49 @@ Pure functions with no external state dependencies.
 """
 
 import re
-from urllib.parse import parse_qs, urlparse, urlunparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse, urlunparse
+
+
+def is_challenge_url(url: str) -> bool:
+    """Identify challenge destinations without matching words inside filenames."""
+    try:
+        parsed = urlparse((url or "").strip())
+    except ValueError:
+        return False
+    challenge_segments = {"challenge", "verify", "verification", "captcha"}
+    segments = {segment.casefold() for segment in (parsed.path or "").split("/")}
+    return bool(segments & challenge_segments) or bool(
+        re.search(r"(?:^|&)challenge=", parsed.query, re.I)
+    )
+
+
+def is_self_reference_url(candidate: str, article_url: str) -> bool:
+    """Return whether a candidate resolves back to the fetched article page."""
+    try:
+        candidate_parts = urlparse(urljoin(article_url, candidate))
+        article_parts = urlparse(article_url)
+    except ValueError:
+        return False
+
+    candidate_path = unquote(candidate_parts.path or "/").rstrip("/") or "/"
+    article_path = unquote(article_parts.path or "/").rstrip("/") or "/"
+    if (
+        candidate_parts.scheme.casefold() != article_parts.scheme.casefold()
+        or candidate_parts.netloc.casefold() != article_parts.netloc.casefold()
+        or candidate_path != article_path
+    ):
+        return False
+
+    query = parse_qs(candidate_parts.query, keep_blank_values=True)
+    if query == parse_qs(article_parts.query, keep_blank_values=True):
+        return True
+
+    return not (
+        any(value.casefold() == "pdf" for value in query.get("format", []))
+        or any(value.casefold() == "render" for value in query.get("pdf", []))
+        or any(value.casefold() == "pdf" for value in query.get("type", []))
+        or any(value.casefold() in {"pdf", "true", "1"} for value in query.get("download", []))
+    )
 
 
 def is_hard_challenge_block_html(html: str) -> bool:

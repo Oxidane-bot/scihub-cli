@@ -40,9 +40,12 @@ jobs:
       - name: Run unit tests
         run: uv run --locked pytest -m "not integration and not e2e"
 
-      - name: Audit dependencies
-        if: matrix.python-version == '3.14'
-        run: uv run --locked --with pip-audit pip-audit
+      - name: Audit installed dependencies
+        if: matrix.python-version == '3.10' || matrix.python-version == '3.14'
+        run: |
+          # Keep the audit tool's dependencies separate from the environment under test.
+          packages=$(uv run --locked python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          uvx --python 3.14 pip-audit --path "$packages"
 
   lint:
     name: Ruff

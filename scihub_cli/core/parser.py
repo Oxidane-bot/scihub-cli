@@ -6,6 +6,7 @@ import re
 from urllib.parse import urljoin, urlparse
 
 from ..utils.logging import get_logger
+from .challenge_detection import is_challenge_url, is_self_reference_url
 from .pdf_link_extractor import extract_ranked_pdf_candidates
 
 logger = get_logger(__name__)
@@ -30,90 +31,23 @@ class ContentParser:
         "cloudflare ray id",
     )
 
-    def __init__(self):
-        pass
-
-    def extract_download_url(self, html_content: str, base_mirror: str) -> str | None:
+    def extract_download_url(
+        self, html_content: str, base_mirror: str, article_url: str | None = None
+    ) -> str | None:
         """Extract the PDF download URL from Sci-Hub HTML."""
         if self._looks_like_scihub_block_page(html_content):
             logger.warning("Detected Sci-Hub block page; no PDF available")
             return None
-        from bs4 import BeautifulSoup
+        from selectolax.lexbor import LexborHTMLParser
 
-        soup = BeautifulSoup(html_content, "html.parser")
+        soup = LexborHTMLParser(html_content)
 
-        # Look for the download button (onclick attribute)
-        button_pattern = r"location\.href=['\"]([^'\"]+)['\"]"
-        buttons = soup.find_all("button", onclick=re.compile(button_pattern))
-        for button in buttons:
-            onclick = button.get("onclick", "")
-            match = re.search(button_pattern, onclick)
-            if match:
-                href = match.group(1)
-                href = self._fix_url_format(href, base_mirror)
-                logger.debug(f"Found download button (onclick): {href}")
-                return self._clean_url(href)
-
-        # Look for the download button or iframe
-        iframe = soup.find("iframe", id="pdf")
-        if iframe and iframe.get("src"):
-            src = iframe.get("src")
-            src = self._fix_url_format(src, base_mirror)
-            logger.debug(f"Found download iframe: {src}")
-            return self._clean_url(src)
-
-        # Look for other iframes pointing directly to PDFs
-        iframe_pdf = soup.find("iframe", src=re.compile(r"(?:/downloads/|\.pdf)(?:\?|#|$)", re.I))
-        if iframe_pdf and iframe_pdf.get("src"):
-            src = iframe_pdf.get("src")
-            src = self._fix_url_format(src, base_mirror)
-            logger.debug(f"Found download iframe (generic): {src}")
-            return self._clean_url(src)
-
-        # Look for download button
-        download_button = soup.find("a", string=re.compile(r"download", re.I))
-        if download_button and download_button.get("href"):
-            href = download_button.get("href")
-            href = self._fix_url_format(href, base_mirror)
-            logger.debug(f"Found download button: {href}")
-            return self._clean_url(href)
-
-        # Look for direct PDF links
-        pdf_link = soup.find("a", href=re.compile(r"(?:/downloads/|\.pdf)(?:\?|#|$)", re.I))
-        if pdf_link and pdf_link.get("href"):
-            href = pdf_link.get("href")
-            href = self._fix_url_format(href, base_mirror)
-            logger.debug(f"Found direct PDF link: {href}")
-            return self._clean_url(href)
-
-        # Look for embed tags
-        embed = soup.find("embed", attrs={"type": "application/pdf"})
-        if embed and embed.get("src"):
-            src = embed.get("src")
-            src = self._fix_url_format(src, base_mirror)
-            logger.debug(f"Found embedded PDF: {src}")
-            return self._clean_url(src)
-
-        # Search directly in the HTML content for download patterns
-        patterns = [
-            r"location\.href=['\"]([^'\"]+)['\"]",
-            r'href=["\'](/downloads/[^"\']+)["\']',
-            r'src=["\'](/downloads/[^"\']+\.pdf)["\']',
-            r'/downloads/[^"\'<>\s]+\.pdf',
-        ]
-
-        for pattern in patterns:
-            matches = re.findall(pattern, html_content)
-            if matches:
-                download_link = matches[0]
-                if isinstance(download_link, tuple):
-                    download_link = download_link[0]
-                download_link = (
-                    download_link.split("#")[0] if "#" in download_link else download_link
-                )
-                full_url = self._fix_url_format(download_link, base_mirror)
-                logger.debug(f"Found download link with pattern {pattern}: {full_url}")
-                return self._clean_url(full_url)
+        # Preserve the historical preference order and skip invalid candidates in place.
+        for candidate, label in self._iter_html_candidates(soup, html_content):
+            result = self._clean_candidate(candidate, base_mirror, article_url)
+            if result:
+                logger.debug("Found %s: %s", label, result)
+                return result
 
         # Fallback to generic high-confidence PDF extraction for JS-heavy pages.
         # Keep a high threshold so challenge/tracker tokens are ignored.
@@ -123,12 +57,64 @@ class ContentParser:
                 continue
             if ".pdf" not in lowered and "/downloads/" not in lowered and "/pdf/" not in lowered:
                 continue
-            full_url = self._fix_url_format(candidate, base_mirror)
-            logger.debug(f"Found download link via ranked fallback (score={score}): {full_url}")
-            return self._clean_url(full_url)
+            result = self._clean_candidate(candidate, base_mirror, article_url)
+            if result:
+                logger.debug(f"Found download link via ranked fallback (score={score}): {result}")
+                return result
 
         logger.warning("Could not find download URL in HTML")
         return None
+
+    @staticmethod
+    def _iter_html_candidates(soup, html_content: str):
+        button_pattern = r"location\.href=['\"]([^'\"]+)['\"]"
+        for button in soup.css("button[onclick]"):
+            match = re.search(button_pattern, button.attributes.get("onclick") or "")
+            if match and match.group(1):
+                yield match.group(1), "download button (onclick)"
+
+        for iframe in soup.css("iframe#pdf[src]"):
+            yield iframe.attributes.get("src"), "download iframe"
+        for iframe in soup.css("iframe[src]"):
+            src = iframe.attributes.get("src") or ""
+            if re.search(r"(?:/downloads/|\.pdf)(?:\?|#|$)", src, re.I):
+                yield src, "generic download iframe"
+
+        for anchor in soup.css("a[href]"):
+            href = anchor.attributes.get("href")
+            if href and re.search(r"download", anchor.text(deep=True, separator=" "), re.I):
+                yield href, "download button"
+        for anchor in soup.css("a[href]"):
+            href = anchor.attributes.get("href") or ""
+            if re.search(r"(?:/downloads/|\.pdf)(?:\?|#|$)", href, re.I):
+                yield href, "direct PDF link"
+
+        for embed in soup.css('embed[type="application/pdf"][src]'):
+            yield embed.attributes.get("src"), "embedded PDF"
+
+        patterns = (
+            r"location\.href=['\"]([^'\"]+)['\"]",
+            r'href=["\'](/downloads/[^"\']+)["\']',
+            r'src=["\'](/downloads/[^"\']+\.pdf)["\']',
+            r"/downloads/[^\"'<>\s]+\.pdf",
+        )
+        for pattern in patterns:
+            for match in re.finditer(pattern, html_content):
+                candidate = match.group(match.lastindex or 0).split("#", 1)[0]
+                if candidate:
+                    yield candidate, "HTML pattern"
+
+    def _clean_candidate(self, url: str, base_mirror: str, article_url: str | None) -> str | None:
+        if not url or not url.strip():
+            return None
+        fixed = self._fix_url_format(url, article_url or base_mirror)
+        return self._clean_url(fixed) if self._candidate_allowed(fixed, article_url) else None
+
+    @staticmethod
+    def _candidate_allowed(url: str, article_url: str | None) -> bool:
+        if is_challenge_url(url):
+            return False
+        return not article_url or not is_self_reference_url(url, article_url)
 
     @classmethod
     def _looks_like_scihub_block_page(cls, html_content: str) -> bool:

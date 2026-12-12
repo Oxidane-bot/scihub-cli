@@ -38,6 +38,20 @@ def test_pmc_extracts_pdf_from_relative_link():
     assert source.get_pdf_url(url) == "https://pmc.ncbi.nlm.nih.gov/articles/PMC6505544/pdf/bar.pdf"
 
 
+def test_pmc_citation_doi_takes_precedence_over_dc_identifier():
+    html = """
+    <meta name="dc.identifier" content="doi:10.1000/early">
+    <meta name="citation_doi" content="10.1000/preferred">
+    """
+    assert PMCSource._extract_metadata_from_html(html) == {"doi": "10.1000/preferred"}
+
+
+def test_pmc_parser_handles_empty_metadata_attributes():
+    html = '<meta name="citation_pdf_url"><meta content="" name="dc.identifier">'
+    assert PMCSource._extract_metadata_from_html(html) is None
+    assert PMCSource._extract_pdf_url_from_html(html, "https://pmc.example/", "PMC1") is None
+
+
 def test_pmc_accepts_pdf_like_urls_directly():
     html = "<html></html>"
     source = PMCSource(downloader=_StubDownloader(html=html))  # type: ignore[arg-type]

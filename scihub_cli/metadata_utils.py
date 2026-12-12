@@ -21,17 +21,17 @@ def extract_metadata(html_content: str) -> dict or None:  # type: ignore
         return None
 
     try:
-        from bs4 import BeautifulSoup
+        from selectolax.lexbor import LexborHTMLParser
 
-        soup = BeautifulSoup(html_content, "html.parser")
+        soup = LexborHTMLParser(html_content)
 
         # Find the citation div which contains both the year and title
-        citation_div = soup.find("div", id="citation")
+        citation_div = soup.css_first("div#citation")
         if not citation_div:
             return None
 
         # Extract citation text
-        citation_text = citation_div.get_text()
+        citation_text = citation_div.text()
 
         # Extract year using regex - looking for (YYYY) pattern
         year_match = re.search(r"\((\d{4})\)", citation_text)
@@ -42,9 +42,9 @@ def extract_metadata(html_content: str) -> dict or None:  # type: ignore
         title = None
 
         # Try to extract the title from an <i> tag if present
-        title_elem = citation_div.find("i")
-        if title_elem and len(title_elem.get_text()) > 10:  # Ensure it's a substantial text
-            title_text = title_elem.get_text()
+        title_elem = citation_div.css_first("i")
+        if title_elem and len(title_elem.text()) > 10:  # Ensure it's a substantial text
+            title_text = title_elem.text()
 
             # Clean up the title - remove everything after period+space or period+journal name
             # This handles formats like "Title. Journal, Vol..."
@@ -84,7 +84,7 @@ def extract_metadata(html_content: str) -> dict or None:  # type: ignore
             # If still no title, try extracting from raw html using regex
             if not title or len(title) < 10:
                 # Look for title patterns in the citation div's HTML
-                citation_html = str(citation_div)
+                citation_html = citation_div.html
                 title_patterns = [
                     r"\)\.\s*([^\.]+)\.",  # Matches text after "). " and before next "."
                     r"\)\s*([^\.]+)\.",  # Matches text after ")" and before next "."

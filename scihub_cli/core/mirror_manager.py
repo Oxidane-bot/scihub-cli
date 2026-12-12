@@ -255,7 +255,7 @@ class MirrorManager:
             if ContentParser._looks_like_scihub_block_page(html):
                 logger.warning(f"BLOCKED: {mirror} returned a block page for {self.probe_doi}")
                 return False
-            candidate = ContentParser().extract_download_url(html, mirror)
+            candidate = ContentParser().extract_download_url(html, mirror, article_url=article_url)
             if not candidate or not self._looks_like_pdf_candidate(candidate):
                 logger.debug(f"FAIL: {mirror} exposed no PDF link for {self.probe_doi}")
                 return False

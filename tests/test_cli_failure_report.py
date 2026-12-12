@@ -136,7 +136,7 @@ def test_client_import_does_not_load_html_parser_until_needed():
         [
             sys.executable,
             "-c",
-            "import sys, scihub_cli.client; assert 'bs4' not in sys.modules",
+            "import sys, scihub_cli.client; assert 'selectolax' not in sys.modules",
         ],
         capture_output=True,
         text=True,
