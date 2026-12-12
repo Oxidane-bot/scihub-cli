@@ -307,9 +307,7 @@ def test_slash_doi_failure_requests_each_mirror_once(monkeypatch, fast_fail, res
         {f"{mirrors[0]}/{doi}": response, f"{mirrors[1]}/{doi}": (success_html, 200)},
         fast_fail=fast_fail,
     )
-    source = SciHubSource(
-        _StubMirrorManager(mirrors), ContentParser(), DOIProcessor(), downloader
-    )
+    source = SciHubSource(_StubMirrorManager(mirrors), ContentParser(), DOIProcessor(), downloader)
 
     assert source.get_pdf_url(doi) == "https://m2.test/downloads/paper.pdf?download=true"
     assert downloader.calls == [f"{mirror}/{doi}" for mirror in mirrors]
