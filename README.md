@@ -32,6 +32,12 @@ A command-line tool for batch downloading academic papers with multi-source supp
 
 ## Recent Updates
 
+### v0.6.1
+
+- OpenAlex and Unpaywall now retain up to two additional open PDF copies per source on separate hosts. The client skips duplicate URLs and rejects provider responses that report a different DOI.
+- Batches with repeated inputs use less memory while preserving input order and a separate result for each entry.
+- Shared metadata lookups and HTML parsing reduce duplicate work across providers.
+
 ### v0.6.0
 
 - Parse HTML with Lexbor, extract PMC metadata and PDF links in one pass, and skip links that lead back to the article or to a verification page.
