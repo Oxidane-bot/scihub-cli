@@ -23,6 +23,7 @@ from .config.domains import (
 )
 from .config.settings import settings
 from .converters.pdf_to_md import PdfToMarkdownConverter
+from .core.challenge_detection import is_scihub_host
 from .core.doi_processor import DOIProcessor
 from .core.downloader import FileDownloader
 from .core.file_manager import FileManager
@@ -452,12 +453,25 @@ class SciHubClient:
                             },
                             html_snapshot_callback=_collect_html_snapshot,
                         )
+                    referer = None
+                    if candidate_source == "Sci-Hub" or is_scihub_host(candidate_url):
+                        sources = getattr(self.source_manager, "sources", None) or {}
+                        for s in sources.values():
+                            if getattr(s, "name", None) == "Sci-Hub":
+                                get_referer = getattr(s, "get_referer_for_url", None)
+                                if callable(get_referer):
+                                    referer = get_referer(candidate_url)
+                                else:
+                                    referer = getattr(s, "last_referer", None)
+                                break
+                    download_kwargs = {"referer": referer} if referer else {}
                     try:
                         try:
                             success, error_msg = self.downloader.download_file(
                                 candidate_url,
                                 output_path,
                                 progress_callback=_handle_progress if progress_callback else None,
+                                **download_kwargs,
                             )
                         except Exception as e:
                             success = False
@@ -481,10 +495,11 @@ class SciHubClient:
                             os.unlink(output_path)
                         success = False
 
-                    if "sci-hub" in candidate_url.lower():
+                    if is_scihub_host(candidate_url):
                         logger.warning("Sci-Hub download failed, invalidating mirror cache")
+                        sources = getattr(self.source_manager, "sources", None) or {}
                         scihub = [
-                            s for s in self.source_manager.sources.values() if s.name == "Sci-Hub"
+                            s for s in sources.values() if getattr(s, "name", None) == "Sci-Hub"
                         ]
                         if scihub:
                             scihub[0].mirror_manager.invalidate_cache()

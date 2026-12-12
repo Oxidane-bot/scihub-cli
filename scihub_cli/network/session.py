@@ -67,10 +67,11 @@ class BasicSession:
             # Avoid flaky proxy paths for Europe PMC endpoints.
             kwargs.setdefault("proxies", {"http": None, "https": None})
 
-        headers = kwargs.get("headers")
-        if headers is None:
-            headers = {}
-            kwargs["headers"] = headers
+        headers = dict(kwargs.get("headers") or {})
+        kwargs["headers"] = headers
         headers.setdefault("Referer", f"{parsed.scheme}://{parsed.netloc}/")
+
+        if "sci-hub." in domain:
+            headers.setdefault("Cookie", "scihub_verified=1")
 
         return session.get(url, **kwargs)

@@ -200,7 +200,7 @@ def normalize_recovery_url(url: str) -> str | None:
 # Hosts that serve Sci-Hub mirror pages or the PDFs those mirrors hand out.
 # sci.bban.top is the document host used by the sci-hub.ren / .ee / .mk mirrors,
 # so Sci-Hub-specific bypass and fast-fail handling has to cover it too.
-SCIHUB_FAMILY_HOST_MARKERS = ("sci-hub", "sci.bban.top")
+SCIHUB_FAMILY_HOST_MARKERS = ("sci-hub", "bban.top")
 
 
 def is_scihub_host(url: str) -> bool:

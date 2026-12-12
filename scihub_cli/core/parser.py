@@ -29,6 +29,9 @@ class ContentParser:
         "__cf_chl",
         "cf-error-details",
         "cloudflare ray id",
+        "verification - sci-hub",
+        "cf-turnstile",
+        "/api/verify-turnstile",
     )
 
     def extract_download_url(

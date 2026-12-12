@@ -275,6 +275,7 @@ class FileDownloader:
         output_path: str,
         progress_callback: Callable[[int, int | None], None] | None = None,
         *,
+        referer: str | None = None,
         _html_recovery_depth: int = 0,
         _visited_urls: set[str] | None = None,
     ) -> tuple[bool, str | None]:
@@ -329,6 +330,7 @@ class FileDownloader:
                     output_path,
                     progress_callback,
                     deadline_ts=deadline_ts,
+                    referer=referer,
                 )
 
             try:
@@ -344,6 +346,7 @@ class FileDownloader:
                     progress_callback=progress_callback,
                     error_msg=error_msg,
                     visited_urls=visited_urls,
+                    referer=referer,
                     _html_recovery_depth=_html_recovery_depth,
                 )
                 if alternate_success:
@@ -354,6 +357,7 @@ class FileDownloader:
                         output_path=output_path,
                         progress_callback=progress_callback,
                         trigger_error=error_msg,
+                        referer=referer,
                     )
                     if fallback_success:
                         return True, None
@@ -375,12 +379,13 @@ class FileDownloader:
                     return False, error_msg
 
                 if isinstance(e, HTMLResponseError) or "403" in error_msg:
+                    bypass_kwargs = {"referer": referer} if referer else {}
                     if "403" in error_msg:
                         logger.warning("Got 403 error, attempting cloudscraper bypass...")
                     else:
                         logger.warning("Got HTML response, attempting cloudscraper bypass...")
                     success, bypass_error = self._download_with_cloudscraper(
-                        url, output_path, progress_callback
+                        url, output_path, progress_callback, **bypass_kwargs
                     )
                     if success:
                         logger.info("Successfully downloaded using cloudscraper bypass")
@@ -393,7 +398,7 @@ class FileDownloader:
                     else:
                         logger.warning("Got HTML response, attempting curl_cffi bypass...")
                     success, bypass_error = self._download_with_curl_cffi(
-                        url, output_path, progress_callback
+                        url, output_path, progress_callback, **bypass_kwargs
                     )
                     if success:
                         logger.info("Successfully downloaded using curl_cffi bypass")
@@ -425,6 +430,7 @@ class FileDownloader:
                     output_path=output_path,
                     progress_callback=progress_callback,
                     trigger_error=error_msg,
+                    referer=referer,
                 )
                 if fallback_success:
                     return True, None
@@ -472,6 +478,7 @@ class FileDownloader:
         progress_callback: Callable[[int, int | None], None] | None,
         error_msg: str,
         visited_urls: set[str],
+        referer: str | None = None,
         _html_recovery_depth: int,
     ) -> bool:
         lowered = (error_msg or "").lower()
@@ -490,6 +497,7 @@ class FileDownloader:
                 candidate,
                 output_path,
                 progress_callback,
+                referer=referer,
                 _html_recovery_depth=_html_recovery_depth + 1,
                 _visited_urls=visited_urls,
             )
@@ -652,20 +660,24 @@ class FileDownloader:
         output_path: str,
         progress_callback: Callable[[int, int | None], None] | None,
         trigger_error: str,
+        referer: str | None = None,
     ) -> tuple[bool, str | None]:
         if not self._should_try_fast_fail_lightweight_bypass(url, trigger_error):
             return False, None
         if self._should_skip_fast_fail_bypass_for_hard_block(url, trigger_error):
             return False, "Hard access block detected; skipping lightweight bypass"
+        bypass_kwargs = {"referer": referer} if referer else {}
         logger.info(f"Fast-fail lightweight bypass attempt (curl_cffi): {url}")
-        success, error = self._download_with_curl_cffi(url, output_path, progress_callback)
+        success, error = self._download_with_curl_cffi(
+            url, output_path, progress_callback, **bypass_kwargs
+        )
         if success:
             return True, None
         if not self._should_retry_fast_fail_lightweight_bypass(error, url=url):
             return False, error
         logger.info(f"Fast-fail lightweight bypass retry (curl_cffi): {url}")
         retry_success, retry_error = self._download_with_curl_cffi(
-            url, output_path, progress_callback
+            url, output_path, progress_callback, **bypass_kwargs
         )
         if retry_success:
             return True, None
@@ -847,6 +859,7 @@ class FileDownloader:
         progress_callback: Callable[[int, int | None], None] | None = None,
         *,
         deadline_ts: float | None = None,
+        referer: str | None = None,
     ) -> tuple[bool, str | None]:
         """
         Single download attempt with error classification.
@@ -866,10 +879,13 @@ class FileDownloader:
                 url,
                 interval_seconds=HostThrottle.download_interval_for(url),
             )
+            if referer:
+                logger.debug(f"[Download] Using Referer header: {referer}")
             response = self.session.get(
                 url,
                 timeout=self._effective_timeout(deadline_ts),
                 stream=True,
+                **({"headers": {"Referer": referer}} if referer else {}),
             )
 
             # Classify HTTP errors
@@ -1037,6 +1053,8 @@ class FileDownloader:
         url: str,
         output_path: str,
         progress_callback: Callable[[int, int | None], None] | None = None,
+        *,
+        referer: str | None = None,
     ) -> tuple[bool, str | None]:
         """Bypass Cloudflare challenges using cloudscraper."""
         try:
@@ -1051,7 +1069,12 @@ class FileDownloader:
         response = None
         try:
             scraper = cloudscraper.create_scraper()
-            response = scraper.get(url, timeout=self.timeout, stream=True)
+            response = scraper.get(
+                url,
+                timeout=self.timeout,
+                stream=True,
+                **({"headers": {"Referer": referer}} if referer else {}),
+            )
 
             if response.status_code != 200:
                 self._emit_html_snapshot(
@@ -1120,6 +1143,8 @@ class FileDownloader:
         url: str,
         output_path: str,
         progress_callback: Callable[[int, int | None], None] | None = None,
+        *,
+        referer: str | None = None,
     ) -> tuple[bool, str | None]:
         """
         Bypass CDN protection using curl_cffi with browser impersonation.
@@ -1163,7 +1188,7 @@ class FileDownloader:
             logger.debug(f"[curl_cffi] Downloading with Chrome 110 impersonation: {url}")
             session = cf_requests.Session()
             landing_url = derive_landing_prefetch_url(url)
-            referer = landing_url or url
+            effective_referer = referer or landing_url or url
             if landing_url:
                 self._prefetch_landing_page_curl_cffi(
                     session=session,
@@ -1173,7 +1198,7 @@ class FileDownloader:
                 url,
                 impersonate="chrome110",
                 timeout=self.timeout,
-                headers={"Referer": referer},
+                headers={"Referer": effective_referer},
                 stream=True,
             )
             self._last_bypass_time[domain] = time.time()
