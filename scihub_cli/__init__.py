@@ -4,7 +4,7 @@ Sci-Hub CLI package.
 A command-line tool for batch downloading academic papers from Sci-Hub.
 """
 
-__version__ = "0.5.4"
+__version__ = "0.6.0"
 
 from typing import TYPE_CHECKING
 

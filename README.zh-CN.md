@@ -32,8 +32,9 @@
 
 ## 最近更新
 
-### 尚未发布
+### v0.6.0
 
+- 用 Lexbor 解析 HTML，一次提取 PMC 元数据和 PDF 链接，跳过指回文章本身或验证页的链接。
 - 批处理逐行读取输入，限制同时排队的任务数，并逐条写入失败报告。单线程下载沿用各主机的请求间隔，取消每篇之间固定的两秒等待。
 - 支持用 `--resume` 复用已校验的本地 PDF。普通 DOI 查询只在需要按年份决定是否尝试备选来源时才查询年份。
 - 接入 [PMC Open Data](https://pmc.ncbi.nlm.nih.gov/tools/cloud/)，按当前版本查找开放获取的论文。OpenAIRE 查询迁移至 [Graph API](https://graph.openaire.eu/docs/apis/graph-api/searching-entities/filtering-search-results/)。
@@ -281,7 +282,7 @@ scihub-cli papers.txt --email your-email@university.edu
 下载文件默认限制为 100 MiB；可通过设置正整数环境变量
 `SCIHUB_MAX_FILE_SIZE`（字节）调整上限。
 
-开发版内置了默认 Sci-Hub 镜像。使用 `--mirror` 可在本次运行中替换默认列表，
+从 0.6.0 版起恢复默认 Sci-Hub 镜像。使用 `--mirror` 可在本次运行中替换默认列表，
 使用 `--no-scihub` 可关闭该来源及镜像检查。两项参数互斥。
 可用 `SCIHUB_MIRROR_PROBE_DOI` 指定镜像检查使用的 DOI。
 

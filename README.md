@@ -32,8 +32,9 @@ A command-line tool for batch downloading academic papers with multi-source supp
 
 ## Recent Updates
 
-### Unreleased
+### v0.6.0
 
+- Parse HTML with Lexbor, extract PMC metadata and PDF links in one pass, and skip links that lead back to the article or to a verification page.
 - Read input line by line, cap the number of queued downloads and stream failure reports. Sequential downloads use per-host throttling without a fixed two-second pause between papers.
 - Added `--resume` to reuse verified local PDFs. DOI lookups now resolve the publication year only when it affects fallback routing.
 - Added [PMC Open Data](https://pmc.ncbi.nlm.nih.gov/tools/cloud/) for current open copies and moved OpenAIRE lookups to the [Graph API](https://graph.openaire.eu/docs/apis/graph-api/searching-entities/filtering-search-results/).
@@ -374,7 +375,7 @@ The directory is created with mode `0700` and the file with mode `0600` on
 POSIX systems. Downloads are capped at 100 MiB by default; set the positive
 `SCIHUB_MAX_FILE_SIZE` environment variable (bytes) to use a different cap.
 
-The development version includes default Sci-Hub mirrors. Use `--mirror` to replace
+Version 0.6.0 restores default Sci-Hub mirrors. Use `--mirror` to replace
 the list for one run or `--no-scihub` to disable this source entirely. The two options
 are mutually exclusive. Set `SCIHUB_MIRROR_PROBE_DOI` to choose the article used for
 mirror checks.
