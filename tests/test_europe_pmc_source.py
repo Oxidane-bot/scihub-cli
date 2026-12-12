@@ -80,3 +80,27 @@ def test_europe_pmc_rate_limit_error_carries_retry_after():
 
     assert exc_info.value.retry_after == 3.0
     EuropePMCHostThrottle.reset_for_tests()
+
+
+@pytest.mark.parametrize(
+    ("source_class", "query", "source_label"),
+    [
+        (EuropePMCSource, 'DOI:"10.1000/example"', "Europe PMC"),
+        (EuropePMCOASource, 'DOI:"10.1000/example" AND OPEN_ACCESS:Y', "Europe PMC OA"),
+    ],
+)
+def test_europe_pmc_variants_keep_query_and_source_label(source_class, query, source_label):
+    source = source_class(timeout=5)
+    response = _response(
+        200,
+        {"resultList": {"result": [{"title": "Example", "isOpenAccess": "Y", "pmcid": "123"}]}},
+    )
+    EuropePMCHostThrottle.reset_for_tests()
+    with (
+        patch.object(source.session, "get", return_value=response) as get,
+        patch.object(EuropePMCHostThrottle, "wait_for_slot"),
+    ):
+        metadata = source.get_metadata("10.1000/example")
+
+    assert get.call_args.kwargs["params"]["query"] == query
+    assert metadata["source"] == source_label

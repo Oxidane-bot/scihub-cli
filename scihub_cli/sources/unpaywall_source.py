@@ -3,7 +3,6 @@ Unpaywall source implementation.
 """
 
 from typing import Any
-from urllib.parse import urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -14,9 +13,13 @@ from ..utils.retry import (
     APIRetryConfig,
     PermanentError,
     RetryableError,
-    retry_with_classification,
 )
 from .base import PaperSource
+from .source_helpers import (
+    BASIC_FAST_FAIL_SKIP_PDF_HOSTS,
+    fetch_cached_metadata,
+    should_skip_fast_fail_pdf,
+)
 
 logger = get_logger(__name__)
 
@@ -24,13 +27,7 @@ logger = get_logger(__name__)
 class UnpaywallSource(PaperSource):
     """Unpaywall open access paper source."""
 
-    _FAST_FAIL_SKIP_PDF_HOSTS = (
-        "sciencedirect.com",
-        "onlinelibrary.wiley.com",
-        "tandfonline.com",
-        "academic.oup.com",
-        "scispace.com",
-    )
+    _FAST_FAIL_SKIP_PDF_HOSTS = BASIC_FAST_FAIL_SKIP_PDF_HOSTS
 
     def __init__(self, email: str, timeout: int = 30, *, fast_fail: bool = False):
         """
@@ -103,17 +100,7 @@ class UnpaywallSource(PaperSource):
             return None
 
     def _should_skip_pdf_url(self, pdf_url: str) -> bool:
-        if not self.fast_fail or not pdf_url:
-            return False
-        parsed = urlparse(pdf_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            return False
-        host = parsed.netloc.lower()
-        if not any(marker in host for marker in self._FAST_FAIL_SKIP_PDF_HOSTS):
-            return False
-        path = (parsed.path or "").lower()
-        query = (parsed.query or "").lower()
-        return path.endswith(".pdf") or ".pdf" in query or "/pdf" in path or "pdfft" in path
+        return should_skip_fast_fail_pdf(pdf_url, self.fast_fail, self._FAST_FAIL_SKIP_PDF_HOSTS)
 
     def get_metadata(self, doi: str) -> dict[str, Any] | None:
         """
@@ -142,31 +129,15 @@ class UnpaywallSource(PaperSource):
         Returns:
             Dictionary with metadata or None
         """
-        # Check cache first
-        if doi in self._metadata_cache:
-            logger.debug(f"[Unpaywall] Using cached metadata for {doi}")
-            return self._metadata_cache[doi]
-
-        # Cache miss - fetch from API with retry
         logger.debug(f"[Unpaywall] Fetching metadata for {doi}")
-
-        def _attempt_fetch():
-            return self._fetch_from_api(doi)
-
-        try:
-            metadata = retry_with_classification(
-                _attempt_fetch, self.retry_config, f"Unpaywall API for {doi}"
-            )
-            # Cache result (even if None)
-            self._metadata_cache[doi] = metadata
-            return metadata
-        except PermanentError:
-            # Cache permanent failures too
-            self._metadata_cache[doi] = None
-            return None
-        except Exception:
-            # Don't cache transient failures that exhausted retries
-            return None
+        return fetch_cached_metadata(
+            self._metadata_cache,
+            doi,
+            lambda: self._fetch_from_api(doi),
+            self.retry_config,
+            f"Unpaywall API for {doi}",
+            logger=logger,
+        )
 
     def _fetch_from_api(self, doi: str) -> dict[str, str] | None:
         """

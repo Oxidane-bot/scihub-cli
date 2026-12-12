@@ -19,9 +19,13 @@ from ..utils.retry import (
     APIRetryConfig,
     PermanentError,
     RetryableError,
-    retry_with_classification,
 )
 from .base import PaperSource
+from .source_helpers import (
+    FAST_FAIL_SKIP_PDF_HOSTS,
+    fetch_cached_metadata,
+    should_skip_fast_fail_pdf,
+)
 
 logger = get_logger(__name__)
 
@@ -31,14 +35,7 @@ class SemanticScholarSource(PaperSource):
 
     _RATE_LIMIT_COOLDOWN_SECONDS = 120
 
-    _FAST_FAIL_SKIP_PDF_HOSTS = (
-        "sciencedirect.com",
-        "onlinelibrary.wiley.com",
-        "tandfonline.com",
-        "academic.oup.com",
-        "downloads.hindawi.com",
-        "scispace.com",
-    )
+    _FAST_FAIL_SKIP_PDF_HOSTS = FAST_FAIL_SKIP_PDF_HOSTS
 
     def __init__(
         self,
@@ -99,11 +96,9 @@ class SemanticScholarSource(PaperSource):
         return time.monotonic() < self._rate_limited_until
 
     def _fetch_metadata(self, doi: str) -> dict[str, Any] | None:
-        if doi in self._metadata_cache:
-            logger.debug(f"[Semantic Scholar] Using cached metadata for {doi}")
-            return self._metadata_cache[doi]
-
-        if self._is_rate_limited():
+        def rate_limited() -> bool:
+            if not self._is_rate_limited():
+                return False
             cooldown = (
                 self._rate_limited_until - time.monotonic() if self._rate_limited_until else 0
             )
@@ -111,22 +106,17 @@ class SemanticScholarSource(PaperSource):
                 "[Semantic Scholar] Skipping API due to recent rate limit (cooldown %.0fs)",
                 cooldown,
             )
-            return None
+            return True
 
-        def _attempt_fetch():
-            return self._fetch_from_api(doi)
-
-        try:
-            metadata = retry_with_classification(
-                _attempt_fetch, self.retry_config, f"Semantic Scholar API for {doi}"
-            )
-            self._metadata_cache[doi] = metadata
-            return metadata
-        except PermanentError:
-            self._metadata_cache[doi] = None
-            return None
-        except Exception:
-            return None
+        return fetch_cached_metadata(
+            self._metadata_cache,
+            doi,
+            lambda: self._fetch_from_api(doi),
+            self.retry_config,
+            f"Semantic Scholar API for {doi}",
+            logger=logger,
+            skip_fetch=rate_limited,
+        )
 
     def _fetch_from_api(self, doi: str) -> dict[str, Any] | None:
         try:
@@ -199,17 +189,9 @@ class SemanticScholarSource(PaperSource):
             raise PermanentError(f"Parse error: {e}") from e
 
     def _should_skip_pdf_url(self, pdf_url: str) -> bool:
-        if not self.fast_fail or not pdf_url:
-            return False
-        parsed = urlparse(pdf_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            return False
-        host = parsed.netloc.lower()
-        if not any(marker in host for marker in self._FAST_FAIL_SKIP_PDF_HOSTS):
-            return False
-        path = (parsed.path or "").lower()
-        query = (parsed.query or "").lower()
-        return path.endswith(".pdf") or ".pdf" in query or "/pdf" in path or "/pdfft" in path
+        return should_skip_fast_fail_pdf(
+            pdf_url, self.fast_fail, self._FAST_FAIL_SKIP_PDF_HOSTS, pdfft_marker="/pdfft"
+        )
 
     @staticmethod
     def _should_skip_landing_url(url: str) -> bool:
