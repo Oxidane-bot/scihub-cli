@@ -5,8 +5,6 @@ HTML content parsing and URL extraction.
 import re
 from urllib.parse import urljoin, urlparse
 
-from bs4 import BeautifulSoup
-
 from ..utils.logging import get_logger
 from .pdf_link_extractor import extract_ranked_pdf_candidates
 
@@ -40,6 +38,8 @@ class ContentParser:
         if self._looks_like_scihub_block_page(html_content):
             logger.warning("Detected Sci-Hub block page; no PDF available")
             return None
+        from bs4 import BeautifulSoup
+
         soup = BeautifulSoup(html_content, "html.parser")
 
         # Look for the download button (onclick attribute)

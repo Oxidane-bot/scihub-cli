@@ -5,8 +5,6 @@ and generating filenames based on that metadata.
 
 import re
 
-from bs4 import BeautifulSoup
-
 
 def extract_metadata(html_content: str) -> dict or None:  # type: ignore
     """
@@ -23,6 +21,8 @@ def extract_metadata(html_content: str) -> dict or None:  # type: ignore
         return None
 
     try:
+        from bs4 import BeautifulSoup
+
         soup = BeautifulSoup(html_content, "html.parser")
 
         # Find the citation div which contains both the year and title

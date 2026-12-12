@@ -11,8 +11,6 @@ import re
 import time
 from urllib.parse import urljoin, urlparse, urlunparse
 
-from bs4 import BeautifulSoup
-
 from ..core.doi_processor import DOIProcessor
 from ..core.downloader import FileDownloader
 from ..utils.logging import get_logger
@@ -172,6 +170,8 @@ class PMCSource(PaperSource):
 
     @staticmethod
     def _extract_pdf_url_from_html(html: str, base_url: str, pmc_id: str) -> str | None:
+        from bs4 import BeautifulSoup
+
         soup = BeautifulSoup(html, "html.parser")
 
         # High-signal: citation_pdf_url meta tag
@@ -203,6 +203,8 @@ class PMCSource(PaperSource):
 
     @classmethod
     def _extract_metadata_from_html(cls, html: str) -> dict[str, str] | None:
+        from bs4 import BeautifulSoup
+
         soup = BeautifulSoup(html, "html.parser")
         doi = None
 

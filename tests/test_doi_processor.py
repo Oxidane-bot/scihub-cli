@@ -1,4 +1,30 @@
 from scihub_cli.core.doi_processor import DOIProcessor
+from scihub_cli.core.identifier_classifier import extract_identifier_from_line
+
+
+def test_simple_bare_doi_uses_canonical_fast_path():
+    value = "10.12345/journal.article-7"
+    assert DOIProcessor.normalize_doi(value) == value
+    assert DOIProcessor.normalize_identifier(value) == value
+    assert extract_identifier_from_line(value) == value
+
+
+def test_simple_doi_fast_path_preserves_cleanup_boundaries():
+    assert DOIProcessor.normalize_doi("10.12345/journal.article-7],") == (
+        "10.12345/journal.article-7"
+    )
+    assert extract_identifier_from_line("10.12345/journal.article-7.") == (
+        "10.12345/journal.article-7"
+    )
+    assert extract_identifier_from_line("10.12345/journal.pdf") == "10.12345/journal"
+    assert DOIProcessor.normalize_doi("10.12345/journal.pdf") == "10.12345/journal.pdf"
+    assert DOIProcessor.normalize_doi("DOI: 10.12345/journal.article-7") == (
+        "10.12345/journal.article-7"
+    )
+    assert DOIProcessor.normalize_doi("10.12345/abc123Digital") == "10.12345/abc123"
+    assert DOIProcessor.normalize_doi("https://doi.org/10.12345/journal.article-7") == (
+        "10.12345/journal.article-7"
+    )
 
 
 def test_normalize_doi_strips_prefix():

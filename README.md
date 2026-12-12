@@ -34,6 +34,8 @@ A command-line tool for batch downloading academic papers with multi-source supp
 
 ### Unreleased
 
+- Read input line by line, cap the number of queued downloads and stream failure reports. Sequential downloads use per-host throttling without a fixed two-second pause between papers.
+- Added `--resume` to reuse verified local PDFs. DOI lookups now resolve the publication year only when it affects fallback routing.
 - Added [PMC Open Data](https://pmc.ncbi.nlm.nih.gov/tools/cloud/) for current open copies and moved OpenAIRE lookups to the [Graph API](https://graph.openaire.eu/docs/apis/graph-api/searching-entities/filtering-search-results/).
 - Unified legacy arXiv IDs and [arXiv-assigned DOIs](https://info.arxiv.org/help/doi.html) with the standard arXiv download path. Direct PDF links skip metadata requests.
 - Restored default mirrors for older or undated papers. Use `--no-scihub` to skip that source and its mirror checks.
@@ -255,6 +257,22 @@ uv run python -m scihub_cli input_file.txt
 
 Where `input_file.txt` is a text file containing DOIs or paper URLs, one per line.
 
+### Resume a batch
+
+Use `--resume` on the first run and on subsequent runs with the same output directory.
+
+```bash
+scihub-cli papers.txt -o research/papers --resume
+```
+
+Each successful download saves a verification record under `.scihub-cli-resume/` in the output directory.
+On the next run, the client checks the input identifier, PDF size and SHA-256 digest before reusing a local file.
+Failed entries, missing files and files that fail verification go through the normal download process.
+Markdown conversion still follows your `--to-md` settings.
+
+Reusing a PDF skips remote update checks. Omit `--resume` to fetch a fresh copy.
+The default behavior keeps existing files and adds a numeric suffix when names collide.
+
 ### Input File Format
 
 Create a text file with one identifier per line. Supports:
@@ -292,7 +310,7 @@ The CLI saves the email in `~/.scihub-cli/config.json`. It can also be included 
 ### Command-Line Options
 
 ```
-usage: scihub-cli [-h] [-o OUTPUT] [-m MIRROR | --no-scihub] [-t TIMEOUT] [-r RETRIES] [-p PARALLEL]
+usage: scihub-cli [-h] [-o OUTPUT] [--resume] [-m MIRROR | --no-scihub] [-t TIMEOUT] [-r RETRIES] [-p PARALLEL]
                   [--enable-core] [--fast-fail] [--no-fast-fail] [--academic-only]
                   [--no-academic-only]
                   [--email EMAIL] [-v] [--version] input_file
@@ -306,6 +324,7 @@ options:
   -h, --help            show this help message and exit
   -o OUTPUT, --output OUTPUT
                         Output directory for downloaded PDFs (default: ./downloads)
+  --resume              Verify and reuse PDFs saved with --resume in this output directory
   -m MIRROR, --mirror MIRROR, --scihub-mirror MIRROR
                         Override defaults with one or more comma-separated mirrors
   --no-scihub           Disable the Sci-Hub source and its mirror checks
@@ -405,12 +424,11 @@ scihub-cli -v papers.txt
 
 The tool uses intelligent multi-source routing:
 
-1. **Year Detection**: Queries Crossref API to determine publication year
-2. **Smart Routing**:
-   - Papers before 2021 → Try fast OA sources, then OpenAIRE, then an optional Sci-Hub mirror
-   - Papers 2021+ → Try fast OA sources, then OpenAIRE (skip Sci-Hub)
-   - Unknown year → Try fast OA sources, then OpenAIRE, then an optional Sci-Hub mirror
-3. **Download Process**:
+1. Read identifiers line by line, group equivalent inputs and return results in input order.
+2. Handle direct links and repository identifiers first. For ordinary DOIs, try the fast open-access sources, then OpenAIRE.
+3. If the publication year affects fallback routing, check cached metadata before querying Crossref.
+   By default, only papers from before 2021 or with an unknown year proceed to Sci-Hub. Use `--no-scihub` to skip this step.
+4. Download and validate the file.
    - Get PDF URL from selected source
    - Download with progress tracking
    - Validate PDF (reject HTML files)
@@ -505,6 +523,19 @@ SCIHUB_CLI_RUN_NETWORK_TESTS=1 uv run pytest -q -m integration
 # Run the installed-package E2E suite after building/installing the wheel
 SCIHUB_CLI_RUN_INTEGRATION=1 uv run pytest -q -m e2e
 ```
+
+### Offline performance measurements
+
+On Linux or macOS, run the following from the source checkout.
+
+```bash
+uv run --locked python scripts/benchmark_performance.py --count 100000 --repeats 3
+```
+
+Add `--baseline /path/to/older/checkout` to compare both revisions with the same interpreter.
+The script measures startup, writing a synthetic failure report and processing repeated, mixed and unique DOI lists.
+It substitutes a local result for each download, so batch timing excludes network traffic.
+Each measurement uses a fresh process. The table reports median times and median peak resident memory (MiB).
 
 ### Test Coverage
 

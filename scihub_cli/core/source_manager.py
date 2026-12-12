@@ -3,6 +3,7 @@ Multi-source manager with intelligent routing and parallel querying.
 """
 
 import contextlib
+import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -62,14 +63,17 @@ class SourceManager:
 
         # Lazy-loaded year detector (only created when needed)
         self._year_detector = None
+        self._year_detector_lock = threading.Lock()
 
     @property
     def year_detector(self):
         """Lazy-load YearDetector only when needed."""
         if self._year_detector is None:
-            from .year_detector import YearDetector
+            with self._year_detector_lock:
+                if self._year_detector is None:
+                    from .year_detector import YearDetector
 
-            self._year_detector = YearDetector()
+                    self._year_detector = YearDetector()
         return self._year_detector
 
     def get_source_chain(
@@ -78,6 +82,7 @@ class SourceManager:
         year: int | None = None,
         *,
         exclude_sources: set[str] | None = None,
+        _defer_year: bool = False,
     ) -> list[PaperSource]:
         """
         Get the optimal source chain for a given identifier based on publication year.
@@ -92,6 +97,8 @@ class SourceManager:
         Args:
             doi: The DOI or identifier to route
             year: Publication year (will be detected if not provided)
+            _defer_year: Internal flag used by the lookup path to wait until
+                all open-access providers fail before resolving the year.
 
         Returns:
             Ordered list of sources to try
@@ -167,11 +174,11 @@ class SourceManager:
             )
 
         # Detect year if not provided and routing is enabled (Crossref only supports DOIs)
-        if year is None and self.enable_year_routing and doi.startswith("10."):
+        if year is None and not _defer_year and self.enable_year_routing and doi.startswith("10."):
             year = self._get_year_smart(doi)
 
         names = [*OPEN_ACCESS_SOURCE_CHAIN, OPENAIRE_FALLBACK]
-        if year is None or year < self.year_threshold:
+        if not _defer_year and (year is None or year < self.year_threshold):
             names.append("Sci-Hub")
         chain = self._build_chain(names)
 
@@ -267,29 +274,90 @@ class SourceManager:
         Returns:
             Tuple of (pdf_url, metadata, source, source_attempts)
         """
-        chain = self.get_source_chain(doi, year, exclude_sources=exclude_sources)
+        # For DOI lookups the year affects only whether the terminal Sci-Hub
+        # fallback is present.  Resolve the open-access chain first so a
+        # successful repository lookup does not pay for an unrelated
+        # Crossref request.  Keep get_source_chain's public routing behavior
+        # unchanged for callers that explicitly ask for a chain.
+        defer_year = year is None and self.enable_year_routing and doi.startswith("10.")
+        chain = self.get_source_chain(
+            doi,
+            year,
+            exclude_sources=exclude_sources,
+            _defer_year=defer_year,
+        )
 
         # A recognized repository identifier already specifies its provider.
         # Try that provider before issuing unrelated metadata requests.
-        if (
+        use_sequential = (
             force_sequential
             or not PARALLEL_QUERY_ENABLED
             or len(chain) <= 1
             or chain[0].name in {"arXiv", "PMC"}
             or (chain[0].name == PMC_DATA and DOIProcessor.extract_pmc_id(doi))
-        ):
-            return self._query_sources_sequential(
+        )
+        # PMCID routes keep the two primary repositories in order. Only
+        # after both miss do we need the two independent Europe PMC queries.
+        pmc_fast_fallback = (
+            not force_sequential
+            and PARALLEL_QUERY_ENABLED
+            and self._max_workers > 1
+            and len(chain) >= 4
+            and {chain[0].name, chain[1].name} == {PMC_DATA, "PMC"}
+            and {chain[2].name, chain[3].name} == EUROPE_PMC_SOURCES
+        )
+        if pmc_fast_fallback:
+            result = self._query_sources_sequential(
+                doi,
+                chain[:2],
+                phase="sequential",
+                html_snapshot_callback=html_snapshot_callback,
+            )
+            if result[0]:
+                return result
+            pdf_url, metadata, source, attempts = self._query_sources_fast_then_slow(
+                doi,
+                chain[2:],
+                html_snapshot_callback=html_snapshot_callback,
+            )
+            for attempt in attempts:
+                attempt["priority"] = self._priority_of(chain, attempt["source"])
+            return pdf_url, metadata, source, [*result[3], *attempts]
+        if use_sequential:
+            result = self._query_sources_sequential(
                 doi,
                 chain,
                 phase="sequential",
                 html_snapshot_callback=html_snapshot_callback,
             )
+        else:
+            result = self._query_sources_fast_then_slow(
+                doi,
+                chain,
+                html_snapshot_callback=html_snapshot_callback,
+            )
+        # Repository-specific chains (including arXiv DOIs) may already
+        # include their own fallback, independent of the publication year.
+        fallback = self.sources.get("Sci-Hub")
+        if (
+            result[0]
+            or not defer_year
+            or fallback is None
+            or fallback.name in (exclude_sources or ())
+            or fallback in chain
+        ):
+            return result
+        detected_year = self._get_year_smart(doi)
+        if detected_year is not None and detected_year >= self.year_threshold:
+            return result
 
-        return self._query_sources_fast_then_slow(
+        pdf_url, metadata, source, attempts = self._query_sources_sequential(
             doi,
-            chain,
+            [fallback],
+            phase="sequential" if use_sequential else "slow_sequential",
             html_snapshot_callback=html_snapshot_callback,
         )
+        return pdf_url, metadata, source, [*result[3], *attempts]
 
     def _query_sources_fast_then_slow(
         self,

@@ -11,12 +11,13 @@ from __future__ import annotations
 import json
 import re
 from html import unescape
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 
-from bs4 import BeautifulSoup
-
 _SKIP_SCHEMES = ("mailto:", "javascript:", "data:", "tel:")
+
+if TYPE_CHECKING:
+    from bs4 import BeautifulSoup
 
 # Conservative regexes for extracting URL-like substrings from raw HTML.
 _RAW_URL_PATTERNS = (
@@ -116,6 +117,8 @@ def extract_ranked_pdf_candidates(html: str, base_url: str) -> list[tuple[int, s
     """
     if not html:
         return []
+
+    from bs4 import BeautifulSoup
 
     soup = BeautifulSoup(html, "html.parser")
     html_unescaped = unescape(html)

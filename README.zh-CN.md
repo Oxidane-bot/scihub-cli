@@ -34,6 +34,8 @@
 
 ### 尚未发布
 
+- 批处理逐行读取输入，限制同时排队的任务数，并逐条写入失败报告。单线程下载沿用各主机的请求间隔，取消每篇之间固定的两秒等待。
+- 支持用 `--resume` 复用已校验的本地 PDF。普通 DOI 查询只在需要按年份决定是否尝试备选来源时才查询年份。
 - 接入 [PMC Open Data](https://pmc.ncbi.nlm.nih.gov/tools/cloud/)，按当前版本查找开放获取的论文。OpenAIRE 查询迁移至 [Graph API](https://graph.openaire.eu/docs/apis/graph-api/searching-entities/filtering-search-results/)。
 - 旧式 arXiv 编号和 [arXiv 分配的 DOI](https://info.arxiv.org/help/doi.html) 使用统一的下载流程，PDF 直链跳过元数据查询。
 - 恢复早期论文和年份未知论文的默认镜像。使用 `--no-scihub` 可关闭该来源和镜像检查。
@@ -238,6 +240,18 @@ uv run python -m scihub_cli 输入文件.txt
 
 其中`输入文件.txt`是包含 DOI / arXiv ID / URL 的文本文件，每行一个。
 
+### 继续上次的批量下载
+
+首次下载和后续重跑都加上 `--resume`，使用同一个输出目录。
+
+```bash
+scihub-cli papers.txt -o research/papers --resume
+```
+
+成功下载后，程序在输出目录的 `.scihub-cli-resume/` 下写入校验记录。重跑时，只有输入标识符匹配、PDF 大小和 SHA-256 校验都通过，才会复用该文件。上次失败、文件缺失或校验未通过的条目会重新下载。`--to-md` 仍按原设置执行。
+
+复用时不会检查远端是否更新。需要获取最新版本时，省略 `--resume` 即可。默认下载会保留已有文件，并给重名的新文件加上编号。
+
 ### 输入文件格式
 
 ```
@@ -274,7 +288,7 @@ scihub-cli papers.txt --email your-email@university.edu
 ### 命令行选项
 
 ```
-用法: scihub-cli [-h] [-o OUTPUT] [-m MIRROR | --no-scihub] [-t TIMEOUT] [-r RETRIES] [-p PARALLEL]
+用法: scihub-cli [-h] [-o OUTPUT] [--resume] [-m MIRROR | --no-scihub] [-t TIMEOUT] [-r RETRIES] [-p PARALLEL]
                  [--enable-core] [--fast-fail] [--no-fast-fail] [--academic-only]
                  [--no-academic-only]
                  [--email EMAIL] [-v] [--version] 输入文件
@@ -288,6 +302,7 @@ scihub-cli papers.txt --email your-email@university.edu
   -h, --help            显示帮助信息并退出
   -o OUTPUT, --output OUTPUT
                         PDF文件的输出目录（默认: ./downloads）
+  --resume              校验并复用同一输出目录中先前用 --resume 下载的 PDF
   -m MIRROR, --mirror MIRROR, --scihub-mirror MIRROR
                         指定镜像以替换默认列表，多个地址用逗号分隔
   --no-scihub           本次运行关闭 Sci-Hub 来源和镜像检查
@@ -369,12 +384,9 @@ uvx scihub-cli papers.txt
 
 该工具采用“多来源查找 + 自动回退”的方式：
 
-1. 读取输入文件（支持 DOI、arXiv ID、URL）
-2. （可选）通过 Crossref 获取发表年份，用于智能路由
-3. 按路由策略查询多个来源获取 PDF 链接与元数据：
-   - 2021 年前：先快速 OA 来源，再 OpenAIRE，最后尝试可用的 Sci-Hub 镜像
-   - 2021 年及以后：先快速 OA 来源，再 OpenAIRE（跳过 Sci-Hub）
-   - 年份未知：先快速 OA 来源，再 OpenAIRE，最后尝试可用的 Sci-Hub 镜像
+1. 逐行读取 DOI、arXiv ID 和 URL，合并等价标识符，按原始顺序返回每条输入的结果。
+2. 优先处理直链及仓储标识符。普通 DOI 先查询开放获取来源，然后尝试 OpenAIRE。
+3. 只有年份会影响后备来源的选择时，才读取缓存的发表年份，必要时再查询 Crossref。默认仅对 2021 年前或年份未知的论文尝试 Sci-Hub。使用 `--no-scihub` 可省去这一步。
 4. 下载 PDF、校验文件有效性（拒绝 HTML）、按元数据生成文件名（如 `[YYYY] - [Title].pdf`）
 
 [混合样本](docs/sample_oa_identifiers.txt) 包含 28 条输入，其中保留了未能解析的条目。
@@ -458,6 +470,17 @@ SCIHUB_CLI_RUN_INTEGRATION=1 uv run pytest -q -m e2e
 - ✅ **下载功能**：网络测试显式开启后才检查真实提供方
 - ✅ **元数据提取**：测试论文元数据解析和文件名生成
 - ✅ **安装**：验证正确的包安装和CLI可用性
+
+### 离线性能测试
+
+在 Linux 或 macOS 上进入源码目录，运行以下命令。
+
+```bash
+uv run --locked python scripts/benchmark_performance.py --count 100000 --repeats 3
+```
+
+加上 `--baseline /path/to/older/checkout` 可用同一解释器对比两个版本。脚本测试命令行启动、模拟失败报告写入，以及三种 DOI 清单的处理速度，分别为全部重复、混合重复和全部唯一。
+批量下载使用本地模拟结果，计时不含实际网络请求。每次测量使用独立进程，表格展示耗时和进程峰值常驻内存（MiB）的中位数。
 
 ### 测试覆盖范围
 

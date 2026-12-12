@@ -6,7 +6,9 @@ import os
 import re
 import time
 from collections.abc import Callable
-from dataclasses import replace
+from copy import copy
+from dataclasses import dataclass
+from functools import lru_cache
 from html import unescape
 from pathlib import Path
 from typing import Any
@@ -34,6 +36,7 @@ from .core.identifier_classifier import (
 )
 from .core.mirror_manager import MirrorManager
 from .core.parser import ContentParser
+from .core.resume import ResumeCache
 from .core.source_manager import SourceManager
 from .models import DownloadProgress, DownloadResult, ProgressCallback
 from .network.session import BasicSession
@@ -59,6 +62,12 @@ logger = get_logger(__name__)
 # small, explicit cap lets us move through a couple of alternate providers
 # without turning a single paper into an unbounded retry loop.
 MAX_SOURCE_FALLBACK_ROUNDS = 2
+
+
+@dataclass(slots=True)
+class _BatchGroup:
+    representative: str
+    entries: list[tuple[int, str, str]]
 
 
 class SciHubClient:
@@ -94,6 +103,7 @@ class SciHubClient:
         fast_fail: bool = False,
         download_deadline_seconds: float | None = None,
         academic_only: bool = False,
+        resume: bool = False,
     ):
         """Initialize client with optional dependency injection."""
 
@@ -116,6 +126,7 @@ class SciHubClient:
         self.fast_fail = fast_fail
         self.download_deadline_seconds = download_deadline_seconds
         self.academic_only = academic_only
+        self.resume_cache = ResumeCache(self.output_dir) if resume else None
         self._pii_doi_cache: dict[str, str | None] = {}
 
         # Dependency injection with defaults
@@ -233,6 +244,35 @@ class SciHubClient:
                     success=False,
                     error=error,
                 )
+
+            if self.resume_cache is not None:
+                started = time.time()
+                cached = self.resume_cache.lookup(identifier)
+                if cached is not None:
+                    md_path, md_success, md_error = self._maybe_convert_pdf(cached.path)
+                    if progress_callback:
+                        progress_callback(
+                            DownloadProgress(
+                                identifier=identifier,
+                                url=Path(cached.path).as_uri(),
+                                bytes_downloaded=cached.size,
+                                total_bytes=cached.size,
+                                done=True,
+                            )
+                        )
+                    logger.info("Reusing verified local PDF for %s", doi)
+                    return DownloadResult(
+                        identifier=identifier,
+                        normalized_identifier=doi,
+                        success=True,
+                        file_path=cached.path,
+                        file_size=cached.size,
+                        source="local-resume",
+                        download_time=time.time() - started,
+                        md_path=md_path,
+                        md_success=md_success,
+                        md_error=md_error,
+                    )
 
             return self._download_single_paper(
                 identifier=identifier,
@@ -644,17 +684,10 @@ class SciHubClient:
                 html_snapshots=self._persist_html_snapshots(identifier, html_events),
             )
 
-        md_path: str | None = None
-        md_success: bool | None = None
-        md_error: str | None = None
-        if self.convert_to_md:
-            try:
-                md_path, md_success, md_error = self._convert_pdf_to_markdown(output_path)
-            except Exception as e:
-                md_success = False
-                md_error = str(e)
-
         file_size = os.path.getsize(output_path)
+        if self.resume_cache is not None:
+            self.resume_cache.remember(identifier, output_path)
+        md_path, md_success, md_error = self._maybe_convert_pdf(output_path)
         logger.info(f"Successfully downloaded {normalized_identifier} ({file_size} bytes)")
         return _build_result(
             success=True,
@@ -954,6 +987,14 @@ class SciHubClient:
             f"https://europepmc.org/articles/{pmc_id}?pdf=render",
         ]
 
+    def _maybe_convert_pdf(self, pdf_path: str) -> tuple[str | None, bool | None, str | None]:
+        if not self.convert_to_md:
+            return None, None, None
+        try:
+            return self._convert_pdf_to_markdown(pdf_path)
+        except Exception as exc:
+            return None, False, str(exc)
+
     def _convert_pdf_to_markdown(self, pdf_path: str) -> tuple[str | None, bool | None, str | None]:
         from .converters.pdf_to_md import MarkdownConvertOptions
 
@@ -1022,132 +1063,139 @@ class SciHubClient:
         parallel = parallel or settings.parallel
         parallel = max(1, parallel)
 
-        # Read input file
-        try:
-            with open(input_file, encoding="utf-8") as f:
-                lines = f.readlines()
-        except OSError as e:
-            logger.error(f"Error reading input file: {e}")
-            # A missing or unreadable input is a caller error, not an empty batch.
-            # Propagating it lets the CLI return a non-zero exit status instead of
-            # reporting a misleading successful run with zero papers.
-            raise
+        # Parse in a generator so the file itself is never materialized. Cache
+        # repeated lines/identifiers: corpora often contain duplicate records,
+        # and extraction, host checks, and normalization all parse URLs.
+        def _entries():
+            try:
+                with open(input_file, encoding="utf-8") as input_lines:
 
-        # Filter out comments and empty lines, and extract clean identifiers.
-        extracted_entries: list[tuple[str, str]] = []
-        for line in lines:
-            raw_line = (line or "").strip()
-            if not raw_line or raw_line.startswith("#"):
-                continue
-            extracted = extract_identifier_from_line(raw_line)
-            if not extracted:
-                continue
-            extracted_entries.append((raw_line, extracted))
+                    @lru_cache(maxsize=4096)
+                    def _extract(raw_line: str) -> str | None:
+                        return extract_identifier_from_line(raw_line)
 
-        raw_identifiers = [entry[1] for entry in extracted_entries]
-        if self.academic_only:
-            total_before_filter = len(extracted_entries)
+                    for line in input_lines:
+                        raw_line = (line or "").strip()
+                        if not raw_line or raw_line.startswith("#"):
+                            continue
+                        identifier = _extract(raw_line)
+                        if identifier:
+                            yield raw_line, identifier
+            except OSError as e:
+                logger.error(f"Error reading input file: {e}")
+                # Preserve the caller-visible error for a missing/unreadable file.
+                raise
 
-            def _should_keep(entry: tuple[str, str]) -> bool:
-                _, identifier = entry
-                if not is_probably_academic_identifier(
-                    identifier,
-                    is_obvious_non_academic_host=self.downloader._is_obvious_non_academic_host,
-                ):
-                    return False
-                return not (self.fast_fail and should_fast_fail_url(identifier, identifier))
+        normalized_groups: dict[str, _BatchGroup] = {}
 
-            extracted_entries = [
-                (original, identifier)
-                for original, identifier in extracted_entries
-                if _should_keep((original, identifier))
-            ]
-            dropped = total_before_filter - len(extracted_entries)
-            logger.info(
-                "Academic-only filter enabled: kept %s/%s identifiers (dropped %s non-academic or non-document URLs)",
-                len(extracted_entries),
-                total_before_filter,
-                dropped,
+        @lru_cache(maxsize=4096)
+        def _normalize(identifier: str) -> tuple[str, str]:
+            return (
+                self.doi_processor.normalize_identifier(identifier),
+                self.doi_processor.normalize_doi(identifier),
             )
-            raw_identifiers = [entry[1] for entry in extracted_entries]
 
-        normalized_groups: dict[str, list[tuple[int, str, str, str]]] = {}
-        for index, (original_identifier, identifier) in enumerate(extracted_entries):
+        @lru_cache(maxsize=4096)
+        def _is_academic(identifier: str) -> bool:
+            return is_probably_academic_identifier(
+                identifier,
+                is_obvious_non_academic_host=self.downloader._is_obvious_non_academic_host,
+            ) and not (self.fast_fail and should_fast_fail_url(identifier, identifier))
+
+        def _store_result(base_result: DownloadResult, entries: list[tuple[int, str, str]]) -> None:
+            for index, original_identifier, original_normalized in entries:
+                result = copy(base_result)
+                result.identifier = original_identifier
+                result.normalized_identifier = original_normalized
+                results[index] = result
+
+        input_count = 0
+        accepted_count = 0
+        dropped_count = 0
+        for original_identifier, identifier in _entries():
+            input_count += 1
+            if self.academic_only and not _is_academic(identifier):
+                dropped_count += 1
+                continue
+            index = accepted_count
+            accepted_count += 1
             # Use a source-aware identity key for batching.  The public
             # ``normalize_doi`` result is still retained per input below so
             # DownloadResult keeps the original URL/DOI semantics, while
             # arXiv and PMC URL/ID variants share one download task.
-            normalized = self.doi_processor.normalize_identifier(identifier)
-            result_normalized = self.doi_processor.normalize_doi(identifier)
-            normalized_groups.setdefault(normalized, []).append(
-                (index, original_identifier, identifier, result_normalized)
-            )
+            normalized, result_normalized = _normalize(identifier)
+            group = normalized_groups.get(normalized)
+            if group is None:
+                # Group keeps only its best download variant and the compact
+                # per-input values needed to reconstruct the public results.
+                group = _BatchGroup(identifier, [])
+                normalized_groups[normalized] = group
+            elif group.representative != identifier:
+                group.representative = select_best_identifier_variant(
+                    [group.representative, identifier]
+                )
+            group.entries.append((index, original_identifier, result_normalized))
 
-        tasks: list[tuple[str, str, list[tuple[int, str, str, str]]]] = []
-        for dedupe_key, entries in normalized_groups.items():
-            variants = [
-                cleaned_identifier for _, _original, cleaned_identifier, _normalized in entries
-            ]
-            representative = select_best_identifier_variant(variants)
-            tasks.append((dedupe_key, representative, entries))
+        if self.academic_only:
+            logger.info(
+                "Academic-only filter enabled: kept %s/%s identifiers (dropped %s non-academic or non-document URLs)",
+                accepted_count,
+                input_count,
+                dropped_count,
+            )
 
         logger.info(
             "Found %s papers to download (%s unique after normalization)",
-            len(extracted_entries),
-            len(tasks),
+            accepted_count,
+            len(normalized_groups),
         )
 
-        unique_results: list[DownloadResult | None] = [None] * len(tasks)
+        results: list[DownloadResult | None] = [None] * accepted_count
 
-        if parallel == 1 or len(tasks) <= 1:
-            for i, (_normalized, identifier, _entries) in enumerate(tasks):
-                logger.info(f"Processing {i + 1}/{len(tasks)}: {identifier}")
-                unique_results[i] = self.download_paper(
-                    identifier, progress_callback=progress_callback
+        if parallel == 1 or len(normalized_groups) <= 1:
+            for i, group in enumerate(normalized_groups.values()):
+                logger.info(f"Processing {i + 1}/{len(normalized_groups)}: {group.representative}")
+                base_result = self.download_paper(
+                    group.representative, progress_callback=progress_callback
                 )
+                _store_result(base_result, group.entries)
 
-                # Add a small delay between sequential downloads
-                if i < len(tasks) - 1:
-                    time.sleep(2)
         else:
-            from concurrent.futures import ThreadPoolExecutor, as_completed
+            from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
-            workers = min(parallel, len(tasks))
-            logger.info(f"Downloading {len(tasks)} unique papers with {workers} workers")
+            workers = min(parallel, len(normalized_groups))
+            logger.info(
+                f"Downloading {len(normalized_groups)} unique papers with {workers} workers"
+            )
 
-            def _download_one(index: int, identifier: str) -> tuple[int, DownloadResult]:
-                return index, self.download_paper(identifier, progress_callback=progress_callback)
+            def _download_one(group: _BatchGroup) -> DownloadResult:
+                return self.download_paper(
+                    group.representative, progress_callback=progress_callback
+                )
 
             with ThreadPoolExecutor(max_workers=workers) as executor:
-                future_to_index = {
-                    executor.submit(_download_one, index, identifier): index
-                    for index, (_normalized, identifier, _entries) in enumerate(tasks)
-                }
-                for future in as_completed(future_to_index):
-                    index, result = future.result()
-                    unique_results[index] = result
-
-        results: list[DownloadResult | None] = [None] * len(raw_identifiers)
-        for task_index, (_dedupe_key, _representative, entries) in enumerate(tasks):
-            base_result = unique_results[task_index]
-            if base_result is None:
-                continue
-            for (
-                original_index,
-                original_identifier,
-                _cleaned_identifier,
-                original_normalized,
-            ) in entries:
-                results[original_index] = replace(
-                    base_result,
-                    identifier=original_identifier,
-                    normalized_identifier=original_normalized,
-                )
+                groups = iter(normalized_groups.values())
+                pending = {}
+                window_size = workers * 2
+                while True:
+                    while len(pending) < window_size:
+                        try:
+                            group = next(groups)
+                        except StopIteration:
+                            break
+                        pending[executor.submit(_download_one, group)] = group
+                    if not pending:
+                        break
+                    completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in completed:
+                        group = pending.pop(future)
+                        base_result = future.result()
+                        _store_result(base_result, group.entries)
 
         results = [result for result in results if result is not None]
 
         successful = sum(1 for result in results if result.success)
-        logger.info(f"Downloaded {successful}/{len(raw_identifiers)} papers")
+        logger.info(f"Downloaded {successful}/{accepted_count} papers")
 
         return results
 

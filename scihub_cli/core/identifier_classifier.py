@@ -83,6 +83,8 @@ def extract_identifier_from_line(line: str) -> str | None:
     """Extract a clean identifier from a raw text line."""
     if not line:
         return None
+    if DOIProcessor._is_simple_doi(line):
+        return line
 
     cleaned = line.strip()
     if not cleaned:

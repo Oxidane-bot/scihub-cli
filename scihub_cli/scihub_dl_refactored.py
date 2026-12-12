@@ -8,17 +8,34 @@ This is the backward-compatible interface that uses the new modular architecture
 
 import argparse
 import json
+import os
 import re
 import sys
+import tempfile
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
-from .client import SciHubClient
 from .config.settings import settings
 from .config.user_config import user_config
 from .models import DownloadResult
 from .utils.logging import get_logger, setup_logging
+
+
+def __getattr__(name: str):
+    """Keep the historical module level client import available on demand."""
+    if name == "SciHubClient":
+        from .client import SciHubClient
+
+        globals()[name] = SciHubClient
+        return SciHubClient
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _client_class():
+    # Resolve the lazy module attribute, including overrides by API clients.
+    return sys.modules[__name__].SciHubClient
 
 
 def _result_to_dict(result: DownloadResult) -> dict:
@@ -43,36 +60,88 @@ def _result_to_dict(result: DownloadResult) -> dict:
 
 
 def _write_failure_report(results: list[DownloadResult], output_dir: str) -> str | None:
-    failures = [result for result in results if not result.success]
-    md_failures = [result for result in results if result.success and result.md_success is False]
-    if not failures and not md_failures:
+    download_failure_count = 0
+    download_success_count = 0
+    md_attempted_count = 0
+    md_success_count = 0
+    md_failure_count = 0
+    for result in results:
+        if result.success:
+            download_success_count += 1
+            if result.md_success is not None:
+                md_attempted_count += 1
+            if result.md_success is True:
+                md_success_count += 1
+            elif result.md_success is False:
+                md_failure_count += 1
+        else:
+            download_failure_count += 1
+
+    if not download_failure_count and not md_failure_count:
         return None
 
-    successful_downloads = [result for result in results if result.success]
-    md_attempted = [result for result in successful_downloads if result.md_success is not None]
-    md_successes = [result for result in successful_downloads if result.md_success is True]
-
+    report_path = Path(output_dir) / "download-report.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "summary": {
             "total": len(results),
-            "download_success": len(successful_downloads),
-            "download_failures": len(failures),
-            "md_attempted": len(md_attempted),
-            "md_success": len(md_successes),
-            "md_failures": len(md_failures),
+            "download_success": download_success_count,
+            "download_failures": download_failure_count,
+            "md_attempted": md_attempted_count,
+            "md_success": md_success_count,
+            "md_failures": md_failure_count,
         },
-        "download_failures": [_result_to_dict(result) for result in failures],
-        "md_failures": [_result_to_dict(result) for result in md_failures],
-        "results": [_result_to_dict(result) for result in results],
     }
+    result_encoder = json.JSONEncoder(ensure_ascii=False)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=report_path.parent, delete=False
+        ) as report_file:
+            temp_path = report_file.name
+            report_file.write("{\n")
+            report_file.write(
+                ",\n".join(
+                    f"  {json.dumps(key)}: {result_encoder.encode(value)}"
+                    for key, value in payload.items()
+                )
+            )
 
-    report_path = Path(output_dir) / "download-report.json"
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+            def write_field(name: str, values) -> None:
+                report_file.write(f",\n  {json.dumps(name)}: [")
+                item_first = True
+                for value in values:
+                    report_file.write(",\n" if not item_first else "\n")
+                    item_first = False
+                    # Keep each record readable on its own line without building the
+                    # full report string or nested copies of every result.
+                    report_file.write("    ")
+                    report_file.write(result_encoder.encode(value))
+                if not item_first:
+                    report_file.write("\n  ")
+                report_file.write("]")
+
+            write_field(
+                "download_failures",
+                (_result_to_dict(result) for result in results if not result.success),
+            )
+            write_field(
+                "md_failures",
+                (
+                    _result_to_dict(result)
+                    for result in results
+                    if result.success and result.md_success is False
+                ),
+            )
+            write_field("results", (_result_to_dict(result) for result in results))
+            report_file.write("\n}\n")
+        os.replace(temp_path, report_path)
+    except Exception:
+        if temp_path is not None:
+            with suppress(FileNotFoundError):
+                os.unlink(temp_path)
+        raise
     return str(report_path)
 
 
@@ -240,10 +309,18 @@ def main():
         help="Disable academic-only filtering and process all input URLs",
     )
     parser.add_argument("--email", help="Email for Unpaywall API (saves to config file)")
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Reuse previously downloaded, verified PDFs from this output directory",
+    )
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose logging")
     parser.add_argument("--version", action="version", version=f"scihub-cli v{__version__}")
 
     args = parser.parse_args()
+
+    # Import the client after argparse handles --help and --version.
+    client_class = _client_class()
 
     # Set up logging
     setup_logging(verbose=args.verbose)
@@ -260,11 +337,9 @@ def main():
     # Initialize client with parameters
     md_output_dir = args.md_output
     if args.to_md and not md_output_dir:
-        import os
-
         md_output_dir = os.path.join(args.output, "md")
 
-    client = SciHubClient(
+    client = client_class(
         output_dir=args.output,
         mirrors=args.mirror,
         timeout=args.timeout,
@@ -282,6 +357,7 @@ def main():
         fast_fail=args.fast_fail,
         download_deadline_seconds=args.download_deadline,
         academic_only=args.academic_only,
+        resume=args.resume,
     )
 
     # Download papers
@@ -289,31 +365,28 @@ def main():
         results = client.download_from_file(args.input_file, args.parallel)
 
         # Print failures if any
-        failures = [result for result in results if not result.success]
-        if failures:
-            logger.warning("The following papers failed to download:")
-            for result in failures:
-                error = result.error or "Unknown error"
-                logger.warning(f"  - {result.identifier}: {error}")
+        failures = False
+        for result in results:
+            if not result.success:
+                if not failures:
+                    logger.warning("The following papers failed to download:")
+                    failures = True
+                logger.warning("  - %s: %s", result.identifier, result.error or "Unknown error")
 
         strict_md = args.to_md and not args.md_warn_only
-        md_failures = [
-            result for result in results if result.success and result.md_success is False
-        ]
-        if md_failures:
-            logger.warning("The following papers failed to convert to Markdown:")
-            for result in md_failures:
-                error = result.md_error or "Unknown error"
-                logger.warning(f"  - {result.identifier}: {error}")
+        md_failures = False
+        for result in results:
+            if result.success and result.md_success is False:
+                if not md_failures:
+                    logger.warning("The following papers failed to convert to Markdown:")
+                    md_failures = True
+                logger.warning("  - %s: %s", result.identifier, result.md_error or "Unknown error")
 
         report_path = _write_failure_report(results, args.output)
         if report_path:
             logger.warning(f"Failure report saved to: {report_path}")
 
-        exit_code = 0 if len(failures) == 0 else 1
-        if strict_md and md_failures:
-            exit_code = 1
-        return exit_code
+        return int(failures or (strict_md and md_failures))
 
     except Exception as e:
         logger.error(f"An error occurred: {e}")
@@ -327,7 +400,7 @@ class SciHubDownloader:
     def __init__(self, output_dir=None, mirror=None, timeout=None, retries=None):
         """Initialize with legacy interface."""
         mirrors = _parse_mirror_argument(mirror)
-        self.client = SciHubClient(
+        self.client = _client_class()(
             output_dir=output_dir, mirrors=mirrors, timeout=timeout, retries=retries
         )
 

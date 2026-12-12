@@ -17,6 +17,7 @@ class DOIProcessor:
 
     DOI_PATTERN = r'\b10\.\d{4,}(?:\.\d+)*\/(?:(?!["&\'<>])\S)+\b'
     _STRICT_DOI_PATTERN = re.compile(r"^10\.\d{4,9}(?:\.\d+)*/[-._;()/:A-Za-z0-9]+$")
+    _SIMPLE_DOI_SUFFIX_PATTERN = re.compile(r"[a-z0-9._-]*[a-z0-9]")
     _ARXIV_ID_PATTERN = re.compile(r"^\d{4}\.\d{4,5}(?:v\d+)?$", re.IGNORECASE)
     _ARXIV_DOI_PREFIX = "10.48550/arxiv."
     _ARXIV_LEGACY_ID_PATTERN = re.compile(
@@ -85,6 +86,13 @@ class DOIProcessor:
         Callers should retain the original URL as a variant so direct PDF and
         landing-page fallbacks remain available.
         """
+        if cls._is_simple_doi(identifier):
+            if identifier.lower().startswith(cls._ARXIV_DOI_PREFIX):
+                arxiv_id = cls.extract_arxiv_id(identifier)
+                if arxiv_id:
+                    return f"arxiv:{arxiv_id.lower()}"
+            return identifier.lower()
+
         value = html.unescape((identifier or "").strip())
         if not value:
             return ""
@@ -287,6 +295,9 @@ class DOIProcessor:
     @classmethod
     def normalize_doi(cls, identifier: str) -> str:
         """Convert URL or DOI to a normalized DOI format."""
+        if cls._is_simple_doi(identifier):
+            return identifier
+
         identifier = html.unescape(identifier.strip())
         identifier = re.sub(r"^doi[:\s]+", "", identifier, flags=re.IGNORECASE)
         identifier = cls._select_primary_url_token(identifier)
@@ -367,6 +378,19 @@ class DOIProcessor:
     @classmethod
     def _is_valid_doi(cls, candidate: str) -> bool:
         return bool(candidate and cls._STRICT_DOI_PATTERN.fullmatch(candidate))
+
+    @classmethod
+    def _is_simple_doi(cls, value: str) -> bool:
+        """Recognize canonical bare DOI text that needs no cleanup or routing."""
+        if not value or not value.startswith("10.") or not cls._STRICT_DOI_PATTERN.fullmatch(value):
+            return False
+        suffix = value.split("/", 1)[1]
+        # Keep the fast path narrower than the DOI grammar: text extraction
+        # may strip a trailing file extension, and normalization has cleanup
+        # rules for more punctuation-heavy suffixes.
+        return bool(cls._SIMPLE_DOI_SUFFIX_PATTERN.fullmatch(suffix)) and not suffix.endswith(
+            ".pdf"
+        )
 
     @classmethod
     def _is_doi_host(cls, host: str) -> bool:

@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 from scihub_cli.models import DownloadResult
@@ -78,3 +80,87 @@ def test_write_failure_report_contains_failures(tmp_path: Path):
     assert payload["download_failures"][0]["source_attempts"]
     assert payload["download_failures"][0]["html_snapshots"]
     assert payload["md_failures"][0]["identifier"] == "10.1/fail-md"
+
+
+def test_failure_report_streams_large_unicode_diagnostics_and_keeps_json_readable(tmp_path: Path):
+    diagnostic = "访问被拒绝 / challenge 页面：\u2028\u2029\u0085" + (
+        "<html>错误内容</html>" * 4000
+    )
+    results = [
+        _build_result(
+            f"10.1/失败-{index}",
+            False,
+            error=diagnostic,
+            source_attempts=[{"source": "测试源", "status": "error", "error": diagnostic}],
+            html_snapshots=[{"source": "测试源", "html": diagnostic}],
+        )
+        for index in range(4)
+    ]
+
+    report_path = _write_failure_report(results, str(tmp_path))
+    serialized = Path(report_path).read_text(encoding="utf-8")
+    payload = json.loads(serialized)
+
+    assert payload["summary"]["download_failures"] == 4
+    assert payload["download_failures"][0]["identifier"] == "10.1/失败-0"
+    assert payload["results"][0]["html_snapshots"][0]["html"] == diagnostic
+    assert '\n  "results": [\n' in serialized
+
+
+def test_failure_report_does_not_replace_existing_report_on_write_error(
+    tmp_path: Path, monkeypatch
+):
+    from scihub_cli import scihub_dl_refactored
+
+    report = tmp_path / "download-report.json"
+    report.write_text("existing report", encoding="utf-8")
+    result = _build_result("10.1/fail", False)
+
+    def fail_conversion(_result):
+        raise RuntimeError("serialization failed")
+
+    monkeypatch.setattr(scihub_dl_refactored, "_result_to_dict", fail_conversion)
+    try:
+        _write_failure_report([result], str(tmp_path))
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("expected report generation to fail")
+
+    assert report.read_text(encoding="utf-8") == "existing report"
+    assert list(tmp_path.glob("tmp*")) == []
+
+
+def test_client_import_does_not_load_html_parser_until_needed():
+    check = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, scihub_cli.client; assert 'bs4' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert check.returncode == 0, check.stderr
+
+
+def test_cli_uses_a_patched_module_level_client(tmp_path: Path, monkeypatch):
+    from scihub_cli import scihub_dl_refactored
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def download_from_file(self, _path, _parallel):
+            return []
+
+    monkeypatch.setitem(vars(scihub_dl_refactored), "SciHubClient", FakeClient)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["scihub-cli", str(tmp_path / "input.txt"), "--output", str(tmp_path)],
+    )
+
+    assert scihub_dl_refactored.main() == 0
