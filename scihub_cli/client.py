@@ -5,13 +5,14 @@ Main Sci-Hub client providing high-level interface with multi-source support.
 import os
 import re
 import time
+from collections import deque
 from collections.abc import Callable
 from copy import copy
 from dataclasses import dataclass
 from functools import lru_cache
 from html import unescape
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlparse
 
 from .config.domains import (
@@ -1150,11 +1151,21 @@ class SciHubClient:
             len(normalized_groups),
         )
 
+        # Keep a compact ordered work list instead of retaining the lookup
+        # dictionary while downloads and the full result set are in memory.
+        groups = deque(normalized_groups.values())
+        group_count = len(groups)
+        del normalized_groups
+        _normalize.cache_clear()
+        _is_academic.cache_clear()
+        del _normalize, _is_academic
+
         results: list[DownloadResult | None] = [None] * accepted_count
 
-        if parallel == 1 or len(normalized_groups) <= 1:
-            for i, group in enumerate(normalized_groups.values()):
-                logger.info(f"Processing {i + 1}/{len(normalized_groups)}: {group.representative}")
+        if parallel == 1 or group_count <= 1:
+            for i in range(group_count):
+                group = groups.popleft()
+                logger.info(f"Processing {i + 1}/{group_count}: {group.representative}")
                 base_result = self.download_paper(
                     group.representative, progress_callback=progress_callback
                 )
@@ -1163,10 +1174,8 @@ class SciHubClient:
         else:
             from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
-            workers = min(parallel, len(normalized_groups))
-            logger.info(
-                f"Downloading {len(normalized_groups)} unique papers with {workers} workers"
-            )
+            workers = min(parallel, group_count)
+            logger.info(f"Downloading {group_count} unique papers with {workers} workers")
 
             def _download_one(group: _BatchGroup) -> DownloadResult:
                 return self.download_paper(
@@ -1174,15 +1183,11 @@ class SciHubClient:
                 )
 
             with ThreadPoolExecutor(max_workers=workers) as executor:
-                groups = iter(normalized_groups.values())
                 pending = {}
                 window_size = workers * 2
                 while True:
-                    while len(pending) < window_size:
-                        try:
-                            group = next(groups)
-                        except StopIteration:
-                            break
+                    while len(pending) < window_size and groups:
+                        group = groups.popleft()
                         pending[executor.submit(_download_one, group)] = group
                     if not pending:
                         break
@@ -1191,13 +1196,17 @@ class SciHubClient:
                         group = pending.pop(future)
                         base_result = future.result()
                         _store_result(base_result, group.entries)
+                        group.entries.clear()
 
-        results = [result for result in results if result is not None]
+        # Every accepted input belongs to exactly one group, and each group is
+        # stored once above. The cast documents that invariant without copying
+        # the result array or checking each slot at runtime.
+        final_results = cast(list[DownloadResult], results)
 
-        successful = sum(1 for result in results if result.success)
+        successful = sum(1 for result in final_results if result.success)
         logger.info(f"Downloaded {successful}/{accepted_count} papers")
 
-        return results
+        return final_results
 
     def _resolve_sciencedirect_pii_to_doi(self, identifier: str) -> str | None:
         parsed = urlparse(identifier or "")

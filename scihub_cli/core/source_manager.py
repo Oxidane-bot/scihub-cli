@@ -6,7 +6,7 @@ import contextlib
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import urlparse
 
@@ -432,60 +432,13 @@ class SourceManager:
         attempts: list[SourceAttempt] = []
 
         for priority, source in enumerate(chain, start=1):
-            started_at = time.time()
-            attempt: SourceAttempt = {
-                "source": source.name,
-                "phase": phase,
-                "priority": priority,
-                "started_at": started_at,
-                "status": "unknown",
-            }
-            metadata = None
-            pdf_url = None
-
-            try:
-                can_handle = source.can_handle(doi)
-                attempt["can_handle"] = can_handle
-                if not can_handle:
-                    logger.debug(f"[Router] Skipping {source.name} (cannot handle identifier)")
-                    attempt["status"] = "skipped"
-                    attempt["reason"] = "cannot_handle"
-                else:
-                    logger.info(f"[Router] Trying {source.name} for {doi}...")
-                    with self._source_trace_context(
-                        source=source,
-                        doi=doi,
-                        phase=phase,
-                        html_snapshot_callback=html_snapshot_callback,
-                    ):
-                        pdf_url = source.get_pdf_url(doi)
-                    if pdf_url:
-                        logger.info(f"[Router] SUCCESS: Found PDF via {source.name}")
-
-                        if hasattr(source, "get_metadata"):
-                            try:
-                                metadata = source.get_metadata(doi)
-                            except Exception as e:
-                                logger.debug(
-                                    f"[Router] Failed to get metadata from {source.name}: {e}"
-                                )
-
-                        if isinstance(metadata, dict):
-                            metadata.setdefault("source", source.name)
-                        attempt["status"] = "success"
-                        attempt["pdf_url"] = pdf_url
-                        attempt["metadata_found"] = bool(metadata)
-                    else:
-                        logger.info(
-                            f"[Router] {source.name} did not find PDF, trying next source..."
-                        )
-                        attempt["status"] = "no_result"
-            except Exception as e:
-                logger.warning(f"[Router] {source.name} error: {e}, trying next source...")
-                attempt["status"] = "error"
-                attempt["error"] = str(e)
-
-            attempt["duration_ms"] = round((time.time() - started_at) * 1000.0, 3)
+            pdf_url, metadata, attempt = self._query_single_source(
+                doi,
+                source,
+                priority,
+                phase=phase,
+                html_snapshot_callback=html_snapshot_callback,
+            )
             attempts.append(attempt)
             if pdf_url:
                 return pdf_url, metadata, source.name, attempts
@@ -527,107 +480,125 @@ class SourceManager:
 
         workers = min(self._max_workers, len(chain))
 
-        # Track results by source name for priority handling
-        results: dict[str, tuple[str | None, dict | None]] = {}
-        attempts_by_source: dict[str, SourceAttempt] = {}
-
-        def query_single_source(
-            source: PaperSource, priority: int
-        ) -> tuple[str, str | None, dict | None, SourceAttempt]:
-            """Query a single source, return (source_name, pdf_url, metadata, attempt)."""
-            started_at = time.time()
-            attempt: SourceAttempt = {
-                "source": source.name,
-                "phase": phase,
-                "priority": priority,
-                "started_at": started_at,
-                "status": "unknown",
-            }
-            try:
-                can_handle = source.can_handle(doi)
-                attempt["can_handle"] = can_handle
-                if not can_handle:
-                    logger.debug(f"[Router] Skipping {source.name} (cannot handle identifier)")
-                    attempt["status"] = "skipped"
-                    attempt["reason"] = "cannot_handle"
-                    return source.name, None, None, attempt
-
-                logger.debug(f"[Router] Starting parallel query to {source.name}...")
-                with self._source_trace_context(
-                    source=source,
-                    doi=doi,
+        attempts: list[SourceAttempt] = []
+        selected: tuple[str, dict | None, str] | None = None
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [
+                executor.submit(
+                    self._query_single_source,
+                    doi,
+                    source,
+                    priority,
                     phase=phase,
                     html_snapshot_callback=html_snapshot_callback,
-                ):
-                    pdf_url = source.get_pdf_url(doi)
-
-                metadata = None
-                if pdf_url and hasattr(source, "get_metadata"):
-                    with contextlib.suppress(Exception):
-                        metadata = source.get_metadata(doi)
-
-                if isinstance(metadata, dict):
-                    metadata.setdefault("source", source.name)
-                if pdf_url:
-                    attempt["status"] = "success"
-                    attempt["pdf_url"] = pdf_url
-                    attempt["metadata_found"] = bool(metadata)
-                else:
-                    attempt["status"] = "no_result"
-                return source.name, pdf_url, metadata, attempt
-            except Exception as e:
-                logger.debug(f"[Router] {source.name} parallel query error: {e}")
-                attempt["status"] = "error"
-                attempt["error"] = str(e)
-                return source.name, None, None, attempt
-            finally:
-                attempt["duration_ms"] = round((time.time() - started_at) * 1000.0, 3)
-
-        executor = ThreadPoolExecutor(max_workers=workers)
-        future_to_source = {
-            executor.submit(query_single_source, source, priority): source
-            for priority, source in enumerate(chain, start=1)
-        }
-
-        try:
-            # Process results as they complete
-            for future in as_completed(future_to_source):
-                source = future_to_source[future]
+                    parallel=True,
+                )
+                for priority, source in enumerate(chain, start=1)
+            ]
+            # All calls run concurrently. Consume in chain order so the first
+            # usable URL remains the same highest-priority provider as before.
+            for priority, (source, future) in enumerate(zip(chain, futures, strict=True), start=1):
                 try:
-                    source_name, pdf_url, metadata, attempt = future.result()
-                    attempts_by_source[source_name] = attempt
+                    pdf_url, metadata, attempt = future.result()
                     if pdf_url:
-                        results[source_name] = (pdf_url, metadata)
-                        logger.info(f"[Router] {source_name} found PDF (parallel)")
+                        logger.info(f"[Router] {source.name} found PDF (parallel)")
+                        if selected is None:
+                            selected = (pdf_url, metadata, source.name)
                     else:
-                        logger.debug(f"[Router] {source_name} did not find PDF (parallel)")
-
+                        logger.debug(f"[Router] {source.name} did not find PDF (parallel)")
                 except Exception as e:
                     logger.debug(f"[Router] Future exception for {source.name}: {e}")
-                    attempts_by_source[source.name] = {
+                    attempt = {
                         "source": source.name,
                         "phase": phase,
-                        "priority": self._priority_of(chain, source.name),
+                        "priority": priority,
                         "status": "error",
                         "error": f"future_exception: {e}",
                     }
-        finally:
-            # ``as_completed`` drains every submitted future.  Wait for the
-            # executor to close cleanly so no source result is lost after the
-            # primary URL has already been selected.
-            executor.shutdown(wait=True, cancel_futures=False)
+                attempts.append(attempt)
 
-        # All futures done, return best result by priority
-        attempts = self._sort_attempts(chain, attempts_by_source)
-        for source in chain:
-            if source.name in results:
-                pdf_url, metadata = results[source.name]
-                if pdf_url:
-                    logger.info(f"[Router] SUCCESS: Using {source.name} (parallel, best available)")
-                    return pdf_url, metadata, source.name, attempts
+        if selected is not None:
+            pdf_url, metadata, source_name = selected
+            logger.info(f"[Router] SUCCESS: Using {source_name} (parallel, best available)")
+            return pdf_url, metadata, source_name, attempts
 
         logger.warning(f"[Router] All sources failed for {doi} (parallel)")
         return None, None, None, attempts
+
+    def _query_single_source(
+        self,
+        doi: str,
+        source: PaperSource,
+        priority: int,
+        *,
+        phase: str,
+        html_snapshot_callback: HtmlSnapshotCallback | None,
+        parallel: bool = False,
+    ) -> tuple[str | None, dict | None, SourceAttempt]:
+        """Run one provider query and build its shared trace record."""
+        started_at = time.time()
+        attempt: SourceAttempt = {
+            "source": source.name,
+            "phase": phase,
+            "priority": priority,
+            "started_at": started_at,
+            "status": "unknown",
+        }
+        metadata = None
+        pdf_url = None
+        try:
+            can_handle = source.can_handle(doi)
+            attempt["can_handle"] = can_handle
+            if not can_handle:
+                logger.debug(f"[Router] Skipping {source.name} (cannot handle identifier)")
+                attempt["status"] = "skipped"
+                attempt["reason"] = "cannot_handle"
+                return None, None, attempt
+
+            if parallel:
+                logger.debug(f"[Router] Starting parallel query to {source.name}...")
+            else:
+                logger.info(f"[Router] Trying {source.name} for {doi}...")
+            with self._source_trace_context(
+                source=source,
+                doi=doi,
+                phase=phase,
+                html_snapshot_callback=html_snapshot_callback,
+            ):
+                pdf_url = source.get_pdf_url(doi)
+
+            if not pdf_url:
+                if not parallel:
+                    logger.info(f"[Router] {source.name} did not find PDF, trying next source...")
+                attempt["status"] = "no_result"
+                return None, None, attempt
+
+            if hasattr(source, "get_metadata"):
+                try:
+                    metadata = source.get_metadata(doi)
+                except Exception as e:
+                    if not parallel:
+                        logger.debug(f"[Router] Failed to get metadata from {source.name}: {e}")
+            if isinstance(metadata, dict):
+                metadata.setdefault("source", source.name)
+
+            if not parallel:
+                logger.info(f"[Router] SUCCESS: Found PDF via {source.name}")
+            attempt["status"] = "success"
+            attempt["pdf_url"] = pdf_url
+            attempt["metadata_found"] = bool(metadata)
+        except Exception as e:
+            if parallel:
+                logger.debug(f"[Router] {source.name} parallel query error: {e}")
+                pdf_url = None
+                metadata = None
+            else:
+                logger.warning(f"[Router] {source.name} error: {e}, trying next source...")
+            attempt["status"] = "error"
+            attempt["error"] = str(e)
+        finally:
+            attempt["duration_ms"] = round((time.time() - started_at) * 1000.0, 3)
+        return pdf_url, metadata, attempt
 
     @contextlib.contextmanager
     def _source_trace_context(
@@ -674,36 +645,6 @@ class SourceManager:
             if source.name == source_name:
                 return priority
         return len(chain) + 1
-
-    def _mark_cancelled_sources(
-        self,
-        *,
-        chain: list[PaperSource],
-        attempts_by_source: dict[str, SourceAttempt],
-        reason: str,
-    ) -> None:
-        for priority, source in enumerate(chain, start=1):
-            if source.name in attempts_by_source:
-                continue
-            attempts_by_source[source.name] = {
-                "source": source.name,
-                "phase": attempts_by_source[next(iter(attempts_by_source))].get("phase")
-                if attempts_by_source
-                else "parallel",
-                "priority": priority,
-                "status": "cancelled",
-                "reason": reason,
-            }
-
-    @staticmethod
-    def _sort_attempts(
-        chain: list[PaperSource], attempts_by_source: dict[str, SourceAttempt]
-    ) -> list[SourceAttempt]:
-        order = {source.name: idx for idx, source in enumerate(chain)}
-        return sorted(
-            attempts_by_source.values(),
-            key=lambda attempt: order.get(str(attempt.get("source")), 999),
-        )
 
     def _get_year_smart(self, doi: str) -> int | None:
         """
