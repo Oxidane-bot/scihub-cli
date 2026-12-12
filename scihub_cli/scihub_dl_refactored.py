@@ -104,7 +104,8 @@ def main():
         prog="scihub-cli",
         description="Multi-source academic paper downloader.",
         epilog=(
-            f"v{__version__} - Sources: OpenAlex, Europe PMC, Unpaywall, arXiv, CORE, Sci-Hub "
+            f"v{__version__} - Sources: OpenAlex, PMC Open Data, Europe PMC, OpenAIRE, "
+            "Unpaywall, arXiv, CORE, Sci-Hub "
             "| Features: intelligent routing"
         ),
     )
@@ -116,14 +117,23 @@ def main():
         default=settings.output_dir,
         help=f"Output directory for downloaded PDFs (default: {settings.output_dir})",
     )
-    parser.add_argument(
+    mirror_options = parser.add_mutually_exclusive_group()
+    mirror_options.add_argument(
         "-m",
         "--mirror",
         "--scihub-mirror",
+        type=_parse_mirror_argument,
         help=(
             "Specific Sci-Hub mirror(s) to use, e.g. https://sci-hub.ren. "
             "Separate several mirrors with commas to keep a fallback chain."
         ),
+    )
+    mirror_options.add_argument(
+        "--no-scihub",
+        dest="mirror",
+        action="store_const",
+        const=[],
+        help="Disable the Sci-Hub source and its mirror checks for this run",
     )
     parser.add_argument(
         "-t",
@@ -248,7 +258,6 @@ def main():
         logger.info("No email configured; Unpaywall will be disabled for this run")
 
     # Initialize client with parameters
-    mirrors = _parse_mirror_argument(args.mirror)
     md_output_dir = args.md_output
     if args.to_md and not md_output_dir:
         import os
@@ -257,7 +266,7 @@ def main():
 
     client = SciHubClient(
         output_dir=args.output,
-        mirrors=mirrors,
+        mirrors=args.mirror,
         timeout=args.timeout,
         retries=args.retries,
         email=email,

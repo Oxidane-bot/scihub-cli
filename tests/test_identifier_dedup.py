@@ -130,3 +130,15 @@ def test_download_from_file_deduplicates_source_specific_identifier_forms(tmp_pa
     assert "https://arxiv.org/pdf/1706.03762.pdf" in calls
     assert "https://europepmc.org/articles/PMC6505544?pdf=render" in calls
     assert [result.identifier for result in results] == identifiers
+
+
+def test_arxiv_assigned_doi_groups_with_unversioned_id_only():
+    variants = [
+        "10.48550/arXiv.2005.14165",
+        "https://doi.org/10.48550/arxiv.2005.14165",
+        "arXiv:2005.14165",
+        "https://arxiv.org/pdf/2005.14165",
+    ]
+    assert {DOIProcessor.normalize_identifier(v) for v in variants} == {"arxiv:2005.14165"}
+    assert DOIProcessor.normalize_identifier("2005.14165v1") == "arxiv:2005.14165v1"
+    assert DOIProcessor.normalize_doi(variants[1]) == "10.48550/arxiv.2005.14165"

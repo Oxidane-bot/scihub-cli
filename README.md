@@ -8,22 +8,22 @@ A command-line tool for batch downloading academic papers with multi-source supp
 
 - **Multi-Source Support**: Intelligently routes downloads across multiple sources
   - **OpenAlex**: OA metadata + full-text link discovery (no email required)
+  - **PMC Open Data** checks the current version and open-access PDF for a DOI or PMCID
   - **Europe PMC**: OA full-text links for biomedical literature (no email required)
   - **OpenAIRE**: Repository-link fallback after faster OA sources (no email required)
   - **arXiv**: Prioritized for preprints (free, no API key needed)
   - **Unpaywall**: For open access papers (requires email)
-  - **Sci-Hub**: Optional fallback for older papers when a user-supplied mirror is available
+  - **Sci-Hub**: Fallback for older papers, disabled with `--no-scihub`
   - **CORE**: Additional OA fallback (disabled by default; opt in with `--enable-core`)
 - **Smart Year-Based Routing**:
   - Papers before 2021: OA sources first, optional Sci-Hub fallback
   - Papers 2021+: OA sources only (skip Sci-Hub)
 - **Parallel Source Querying**: Fast sources queried in parallel with slow-source fallback
-- **Article-Specific Mirror Testing**: Validates a supplied mirror against an article page and PDF link
+- **Article-Specific Mirror Testing**: Checks a probe article for a PDF or a download link
 - **Smart Metadata Caching**: Avoids redundant API calls across sources
 - **Smart Fallback**: Automatically tries alternative sources if primary fails
 - **Flexible Input**: Download papers using DOIs, arXiv IDs, or URLs
 - Batch processing from a text file
-- Validates explicitly supplied mirrors before using them
 - Customizable output directory
 - Robust error handling and retries
 - PDF validation (rejects HTML files)
@@ -31,6 +31,12 @@ A command-line tool for batch downloading academic papers with multi-source supp
 - **Metadata-based Filenames**: Automatically names files as `[YYYY] - [Title].pdf` for easy organization
 
 ## Recent Updates
+
+### Unreleased
+
+- Added [PMC Open Data](https://pmc.ncbi.nlm.nih.gov/tools/cloud/) for current open copies and moved OpenAIRE lookups to the [Graph API](https://graph.openaire.eu/docs/apis/graph-api/searching-entities/filtering-search-results/).
+- Unified legacy arXiv IDs and [arXiv-assigned DOIs](https://info.arxiv.org/help/doi.html) with the standard arXiv download path. Direct PDF links skip metadata requests.
+- Restored default mirrors for older or undated papers. Use `--no-scihub` to skip that source and its mirror checks.
 
 ### v0.5.4
 
@@ -253,7 +259,8 @@ Where `input_file.txt` is a text file containing DOIs or paper URLs, one per lin
 
 Create a text file with one identifier per line. Supports:
 - **DOIs**: `10.1038/nature12373`
-- **arXiv IDs**: `2301.12345` or `arxiv:2401.00001`
+- **arXiv IDs and DOIs** include `2301.12345`, `arxiv:2401.00001v2`, `hep-th/9901001` and `10.48550/arXiv.2005.14165`
+- **PMC IDs** include `PMC6505544`
 - **URLs**:
   - DOI URLs: `https://doi.org/10.1126/science.abc1234`
   - Direct PDF URLs: `https://files.eric.ed.gov/fulltext/EJ1358705.pdf`
@@ -280,12 +287,12 @@ Set an email if you want Unpaywall open-access lookup. If no email is provided, 
 scihub-cli papers.txt --email your-email@university.edu
 ```
 
-The email is saved to `~/.scihub-cli/config.json` and sent only to Unpaywall for rate limiting (not tracking).
+The CLI saves the email in `~/.scihub-cli/config.json`. It can also be included in OpenAlex and Crossref requests.
 
 ### Command-Line Options
 
 ```
-usage: scihub-cli [-h] [-o OUTPUT] [-m MIRROR] [-t TIMEOUT] [-r RETRIES] [-p PARALLEL]
+usage: scihub-cli [-h] [-o OUTPUT] [-m MIRROR | --no-scihub] [-t TIMEOUT] [-r RETRIES] [-p PARALLEL]
                   [--enable-core] [--fast-fail] [--no-fast-fail] [--academic-only]
                   [--no-academic-only]
                   [--email EMAIL] [-v] [--version] input_file
@@ -299,8 +306,9 @@ options:
   -h, --help            show this help message and exit
   -o OUTPUT, --output OUTPUT
                         Output directory for downloaded PDFs (default: ./downloads)
-  -m MIRROR, --mirror MIRROR
-                        Specific Sci-Hub mirror to use
+  -m MIRROR, --mirror MIRROR, --scihub-mirror MIRROR
+                        Override defaults with one or more comma-separated mirrors
+  --no-scihub           Disable the Sci-Hub source and its mirror checks
   -t TIMEOUT, --timeout TIMEOUT
                         Request timeout in seconds (default: 15)
   -r RETRIES, --retries RETRIES
@@ -347,11 +355,10 @@ The directory is created with mode `0700` and the file with mode `0600` on
 POSIX systems. Downloads are capped at 100 MiB by default; set the positive
 `SCIHUB_MAX_FILE_SIZE` environment variable (bytes) to use a different cap.
 
-Sci-Hub mirrors are intentionally not bundled: mirror domains change often,
-and a home page returning HTTP 200 does not prove that it can serve a paper.
-Use `--mirror https://...` to supply one. The CLI checks an article-specific
-DOI page and requires a concrete PDF/download link before using it. Set
-`SCIHUB_MIRROR_PROBE_DOI` to choose a different probe DOI when needed.
+The development version includes default Sci-Hub mirrors. Use `--mirror` to replace
+the list for one run or `--no-scihub` to disable this source entirely. The two options
+are mutually exclusive. Set `SCIHUB_MIRROR_PROBE_DOI` to choose the article used for
+mirror checks.
 
 ### Examples
 
@@ -387,8 +394,8 @@ scihub-cli --enable-core papers.txt
 # Specify output directory
 scihub-cli -o research/papers papers.txt
 
-# Use a user-supplied mirror (it is article-checked before use)
-scihub-cli -m https://sci-hub.se papers.txt
+# Run the mixed sample without Sci-Hub
+uv run --locked scihub-cli docs/sample_oa_identifiers.txt --no-scihub -o downloads/oa
 
 # Increase verbosity
 scihub-cli -v papers.txt
@@ -411,7 +418,7 @@ The tool uses intelligent multi-source routing:
 
 ### Why Multi-Source?
 
-- **Sci-Hub**: A conditional fallback for older literature; no mirror is shipped as a verified default
+- **Sci-Hub**: A fallback for older or undated papers when an available mirror passes the article check
 - **Unpaywall**: Open-access discovery that requires an email address
 - **Combined**: OA-first routing with optional, article-checked Sci-Hub fallback
 
@@ -423,7 +430,8 @@ The tool automatically adapts HTTP headers for different publishers:
 
 ## Coverage and Success Rates
 
-There is no maintained success-rate benchmark for this project. Results vary
+The [sample list](docs/sample_oa_identifiers.txt) includes 28 inputs and retains unresolved cases.
+Check `download-report.json` in the output directory when a run has failures. Results vary
 with the identifier, publication date, OA availability, provider rate limits,
 network conditions, and whether a working optional mirror or Unpaywall email
 is configured. The project does not promise a fixed percentage.
@@ -433,7 +441,7 @@ is configured. The project does not promise a fixed percentage.
 - Not all papers are available through Sci-Hub or Unpaywall
 - Unpaywall only covers open access papers
 - Some publishers may block automated downloads
-- Sci-Hub mirrors change frequently; no default mirror is currently shipped
+- Mirror availability changes frequently, including for the built-in list
 - `r.jina.ai` fallback requests omit query strings, so pages that require a query parameter may not recover
 - A 100 MiB per-file cap prevents accidental/unbounded downloads; large papers require `SCIHUB_MAX_FILE_SIZE`
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from urllib.parse import urlparse, urlunparse
 
+from ..core.doi_processor import DOIProcessor
 from ..utils.logging import get_logger
 from .base import PaperSource
 
@@ -59,7 +60,7 @@ class DirectPDFSource(PaperSource):
             return True
 
         # Generic direct-PDF heuristic
-        if parsed.path.lower().endswith(".pdf"):
+        if parsed.path.lower().endswith(".pdf") or DOIProcessor.is_arxiv_pdf_url(cleaned):
             return True
 
         # Some sites expose the filename in query string, e.g. ?file=paper.pdf

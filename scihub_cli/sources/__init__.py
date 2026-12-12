@@ -12,6 +12,7 @@ from .html_landing_source import HTMLLandingSource
 from .openaire_source import OpenAireSource
 from .openalex_source import OpenAlexSource
 from .osti_source import OSTISource
+from .pmc_open_data_source import PMCOpenDataSource
 from .pmc_source import PMCSource
 from .scihub_source import SciHubSource
 from .semantic_scholar_source import SemanticScholarSource
@@ -29,6 +30,7 @@ __all__ = [
     "EuropePMCOASource",
     "DirectPDFSource",
     "OSTISource",
+    "PMCOpenDataSource",
     "PMCSource",
     "HTMLLandingSource",
     "BASESource",

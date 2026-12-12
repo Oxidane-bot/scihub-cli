@@ -8,22 +8,22 @@
 
 - **多数据源支持**: 智能路由多个下载源
   - **OpenAlex**: 开放获取元数据与全文链接发现（无需邮箱）
+  - **PMC Open Data** 根据 DOI 或 PMCID 核对当前版本并查找开放获取的 PDF
   - **Europe PMC**: 生物医学 OA 全文链接（无需邮箱）
   - **OpenAIRE**: 在更快的 OA 来源之后顺序查询的仓储链接备选源（无需邮箱）
   - **arXiv**: 预印本优先 (免费,无需 API key)
   - **Unpaywall**: 开放获取论文 (需要邮箱)
-  - **Sci-Hub**: 可选的历史论文备选源（需要用户提供并通过检查的镜像）
+  - **Sci-Hub**: 历史论文备选源，可用 `--no-scihub` 关闭
   - **CORE**: 额外的开放获取备选（默认关闭，可用 `--enable-core` 开启）
 - **智能年份路由**:
   - 2021年前论文: 先 OA 源，再尝试可用的 Sci-Hub 镜像
-  - 2021年后论文: 仅 OA 源 (跳过 Sci-Hub)
+  - 2021 年及以后发表的论文: 仅 OA 源 (跳过 Sci-Hub)
 - **并行源查询**: 快源并行查询，慢源作为兜底
-- **论文级镜像检查**: 针对具体论文页面和 PDF 链接验证用户提供的镜像
+- **论文级镜像检查**: 检查指定论文页面能否返回 PDF 或下载链接
 - **智能元数据缓存**: 避免跨源重复 API 调用
 - **智能回退**: 主要来源失败时自动尝试备用来源
 - **灵活输入**: 支持 DOI、arXiv ID，以及 URL（doi.org、直链PDF、PMC文章页、开放获取落地页自动提取PDF等）
 - 支持从文本文件批量处理
-- 使用前验证显式指定的镜像
 - 可自定义输出目录
 - 完善的错误处理和重试机制
 - PDF验证 (拒绝HTML文件)
@@ -31,6 +31,12 @@
 - **基于元数据的文件名**: 自动命名为 `[年份] - [标题].pdf` 便于整理
 
 ## 最近更新
+
+### 尚未发布
+
+- 接入 [PMC Open Data](https://pmc.ncbi.nlm.nih.gov/tools/cloud/)，按当前版本查找开放获取的论文。OpenAIRE 查询迁移至 [Graph API](https://graph.openaire.eu/docs/apis/graph-api/searching-entities/filtering-search-results/)。
+- 旧式 arXiv 编号和 [arXiv 分配的 DOI](https://info.arxiv.org/help/doi.html) 使用统一的下载流程，PDF 直链跳过元数据查询。
+- 恢复早期论文和年份未知论文的默认镜像。使用 `--no-scihub` 可关闭该来源和镜像检查。
 
 ### v0.5.4
 
@@ -236,6 +242,10 @@ uv run python -m scihub_cli 输入文件.txt
 
 ```
 # 以井号开头的行为注释
+arXiv:1202.2745v1
+hep-th/9901001
+10.48550/arXiv.2005.14165
+PMC6505544
 10.1038/s41586-020-2649-2
 https://files.eric.ed.gov/fulltext/EJ1358705.pdf
 https://pmc.ncbi.nlm.nih.gov/articles/PMC6505544/
@@ -251,21 +261,20 @@ https://pmc.ncbi.nlm.nih.gov/articles/PMC6505544/
 scihub-cli papers.txt --email your-email@university.edu
 ```
 
-邮箱会保存到 `~/.scihub-cli/config.json`，仅用于 Unpaywall 的速率限制，不会跟踪。
+邮箱会保存到 `~/.scihub-cli/config.json`。除了 Unpaywall，OpenAlex 和 Crossref 请求也可能包含该邮箱。
 
 在 POSIX 系统上，配置目录默认权限为 `0700`，配置文件为 `0600`。单个
 下载文件默认限制为 100 MiB；可通过设置正整数环境变量
 `SCIHUB_MAX_FILE_SIZE`（字节）调整上限。
 
-项目不再内置 Sci-Hub 镜像：镜像域名变化频繁，首页返回 HTTP 200 不能证明
-它能提供论文。使用 `--mirror https://...` 指定镜像后，CLI 会检查具体 DOI
-页面并要求存在明确的 PDF/下载链接；必要时可用 `SCIHUB_MIRROR_PROBE_DOI`
-指定用于健康检查的 DOI。
+开发版内置了默认 Sci-Hub 镜像。使用 `--mirror` 可在本次运行中替换默认列表，
+使用 `--no-scihub` 可关闭该来源及镜像检查。两项参数互斥。
+可用 `SCIHUB_MIRROR_PROBE_DOI` 指定镜像检查使用的 DOI。
 
 ### 命令行选项
 
 ```
-用法: scihub-cli [-h] [-o OUTPUT] [-m MIRROR] [-t TIMEOUT] [-r RETRIES] [-p PARALLEL]
+用法: scihub-cli [-h] [-o OUTPUT] [-m MIRROR | --no-scihub] [-t TIMEOUT] [-r RETRIES] [-p PARALLEL]
                  [--enable-core] [--fast-fail] [--no-fast-fail] [--academic-only]
                  [--no-academic-only]
                  [--email EMAIL] [-v] [--version] 输入文件
@@ -279,8 +288,9 @@ scihub-cli papers.txt --email your-email@university.edu
   -h, --help            显示帮助信息并退出
   -o OUTPUT, --output OUTPUT
                         PDF文件的输出目录（默认: ./downloads）
-  -m MIRROR, --mirror MIRROR
-                        指定要使用的Sci-Hub镜像站点
+  -m MIRROR, --mirror MIRROR, --scihub-mirror MIRROR
+                        指定镜像以替换默认列表，多个地址用逗号分隔
+  --no-scihub           本次运行关闭 Sci-Hub 来源和镜像检查
   -t TIMEOUT, --timeout TIMEOUT
                         请求超时时间（秒）（默认: 15）
  -r RETRIES, --retries RETRIES
@@ -345,8 +355,8 @@ scihub-cli --enable-core papers.txt
 # 指定输出目录
 scihub-cli -o research/papers papers.txt
 
-# 使用用户提供的镜像站点（使用前会进行论文级检查）
-scihub-cli -m https://sci-hub.se papers.txt
+# 用混合样本复测，关闭 Sci-Hub
+uv run --locked scihub-cli docs/sample_oa_identifiers.txt --no-scihub -o downloads/oa
 
 # 增加详细度
 scihub-cli -v papers.txt
@@ -363,15 +373,18 @@ uvx scihub-cli papers.txt
 2. （可选）通过 Crossref 获取发表年份，用于智能路由
 3. 按路由策略查询多个来源获取 PDF 链接与元数据：
    - 2021 年前：先快速 OA 来源，再 OpenAIRE，最后尝试可用的 Sci-Hub 镜像
-   - 2021 年后：先快速 OA 来源，再 OpenAIRE（跳过 Sci-Hub）
+   - 2021 年及以后：先快速 OA 来源，再 OpenAIRE（跳过 Sci-Hub）
    - 年份未知：先快速 OA 来源，再 OpenAIRE，最后尝试可用的 Sci-Hub 镜像
 4. 下载 PDF、校验文件有效性（拒绝 HTML）、按元数据生成文件名（如 `[YYYY] - [Title].pdf`）
+
+[混合样本](docs/sample_oa_identifiers.txt) 包含 28 条输入，其中保留了未能解析的条目。
+如有失败，可在输出目录的 `download-report.json` 中查看各来源的尝试记录。
 
 ## 限制
 
 - 并非所有论文都能从这些来源获取到 PDF
 - Unpaywall/CORE 只覆盖开放获取（OA）内容
-- Sci-Hub 镜像经常变化，项目当前不提供默认镜像
+- 镜像可用性经常变化，内置镜像也可能失效
 - 部分出版商可能会限制自动化下载
 - `r.jina.ai` 回退不会携带 query 参数，因此依赖 query 参数的页面可能无法恢复
 - 100 MiB 的单文件上限用于防止意外的无界下载；大文件可通过 `SCIHUB_MAX_FILE_SIZE` 调整

@@ -18,6 +18,7 @@ class DOIProcessor:
     DOI_PATTERN = r'\b10\.\d{4,}(?:\.\d+)*\/(?:(?!["&\'<>])\S)+\b'
     _STRICT_DOI_PATTERN = re.compile(r"^10\.\d{4,9}(?:\.\d+)*/[-._;()/:A-Za-z0-9]+$")
     _ARXIV_ID_PATTERN = re.compile(r"^\d{4}\.\d{4,5}(?:v\d+)?$", re.IGNORECASE)
+    _ARXIV_DOI_PREFIX = "10.48550/arxiv."
     _ARXIV_LEGACY_ID_PATTERN = re.compile(
         r"^[A-Za-z][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)?/\d{7}(?:v\d+)?$",
         re.IGNORECASE,
@@ -98,6 +99,10 @@ class DOIProcessor:
         if is_http_url or value.lower().startswith(("10.", "doi:")):
             normalized = cls.normalize_doi(value)
             if cls._is_valid_doi(normalized):
+                if normalized.lower().startswith(cls._ARXIV_DOI_PREFIX):
+                    arxiv_id = cls.extract_arxiv_id(normalized)
+                    if arxiv_id:
+                        return f"arxiv:{arxiv_id.lower()}"
                 return normalized.lower()
 
         arxiv_id = cls.extract_arxiv_id(value)
@@ -135,37 +140,49 @@ class DOIProcessor:
         if not value:
             return None
 
-        value = re.sub(r"^arxiv:\s*", "", value, flags=re.IGNORECASE)
+        value = re.sub(r"^(?:arxiv|doi):\s*", "", value, flags=re.IGNORECASE)
         value = re.sub(r"\s+", "", value)
 
         parsed = urlparse(value)
         if parsed.scheme in {"http", "https"} and parsed.netloc:
             host = (parsed.hostname or "").lower()
-            if host.startswith("www."):
-                host = host[4:]
-            if host == "arxiv.org" or host.endswith(".arxiv.org"):
-                path = unquote(parsed.path or "").strip("/")
-                match = re.match(r"(?:abs|pdf|e-print|html)/(.+)$", path, re.IGNORECASE)
+            path = unquote(parsed.path or "").strip("/")
+            if cls._is_doi_host(host):
+                if not path.lower().startswith(cls._ARXIV_DOI_PREFIX):
+                    return None
+                value = path
+            elif host == "arxiv.org" or host.endswith(".arxiv.org"):
+                match = re.fullmatch(r"(?:abs|pdf|e-print|html)/(.+)", path, re.IGNORECASE)
                 if not match:
                     return None
                 value = match.group(1)
+            else:
+                return None
 
-        value = value.strip().strip("/[]()<>\"'")
-        if value.lower().endswith(".pdf"):
-            value = value[:-4]
+        if value.lower().startswith(cls._ARXIV_DOI_PREFIX):
+            value = value[len(cls._ARXIV_DOI_PREFIX) :]
+        else:
+            value = value.strip("/[]()<>\"'")
+            if value.lower().endswith(".pdf"):
+                value = value[:-4]
         if cls._ARXIV_ID_PATTERN.fullmatch(value):
-            return value
+            return value.lower()
         # The pre-2007 arXiv namespace uses a category and a seven-digit
         # identifier (for example ``hep-th/9901001``).  Do not split this on
         # the slash: it is part of the identity, not a URL path separator.
         if cls._ARXIV_LEGACY_ID_PATTERN.fullmatch(value):
             return value.lower()
-        # A new-style arXiv URL may contain an accidental trailing component
-        # after the ID; source handlers only consume the ID.
-        value = value.split("/", 1)[0]
-        if cls._ARXIV_ID_PATTERN.fullmatch(value):
-            return value
         return None
+
+    @classmethod
+    def is_arxiv_pdf_url(cls, identifier: str) -> bool:
+        """Recognize arXiv PDF endpoints with or without the .pdf suffix."""
+        parsed = urlparse(identifier)
+        return (
+            parsed.scheme in {"http", "https"}
+            and parsed.path.lower().startswith("/pdf/")
+            and cls.extract_arxiv_id(identifier) is not None
+        )
 
     @classmethod
     def extract_pmc_id(cls, identifier: str) -> str | None:

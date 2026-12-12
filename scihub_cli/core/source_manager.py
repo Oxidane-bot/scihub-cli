@@ -21,9 +21,12 @@ HtmlSnapshotCallback = Callable[[dict[str, Any]], None]
 # Configuration for source routing and parallel queries.
 PARALLEL_QUERY_WORKERS = 4  # Max concurrent source queries
 PARALLEL_QUERY_ENABLED = True  # Can be disabled for debugging
+PMC_DATA = "PMC Open Data"
+EUROPE_PMC_SOURCES = {"Europe PMC OA", "Europe PMC"}
 OPEN_ACCESS_SOURCE_CHAIN = (
     "OpenAlex",
     "Unpaywall",
+    PMC_DATA,
     "Europe PMC OA",
     "Europe PMC",
     "arXiv",
@@ -102,12 +105,15 @@ class SourceManager:
         # rate-limited, and unnecessary when the caller supplied the exact
         # document endpoint.  Keep this check before the broader arXiv URL
         # branch so /abs/ and /html/ URLs retain their metadata-aware routing.
-        if is_url_input and "Direct PDF" in self.sources:
-            path_lower = parsed.path.lower()
-            query_lower = (parsed.query or "").lower()
-            if path_lower.endswith(".pdf") or ".pdf" in query_lower:
-                logger.info("[Router] Detected direct PDF URL input, using Direct PDF only")
-                return self._filter_chain(self._build_chain(["Direct PDF"]), exclude_sources)
+        direct_pdf = is_url_input and (
+            parsed.path.lower().endswith(".pdf")
+            or ".pdf" in parsed.query.lower()
+            or DOIProcessor.is_arxiv_pdf_url(doi)
+        )
+        direct_failed = "Direct PDF" in (exclude_sources or ())
+        if direct_pdf and "Direct PDF" in self.sources and not direct_failed:
+            logger.info("[Router] Detected direct PDF URL input, using Direct PDF only")
+            return [self.sources["Direct PDF"]]
 
         # arXiv URLs: use arXiv fast path with URL handlers as fallback.
         if is_url_input and "arXiv" in self.sources and self.sources["arXiv"].can_handle(doi):
@@ -121,7 +127,7 @@ class SourceManager:
 
         # Non-URL arXiv identifiers: OA chain is still appropriate.
         if "arXiv" in self.sources and self.sources["arXiv"].can_handle(doi):
-            logger.info("[Router] Detected arXiv identifier, using arXiv -> OA sources -> Sci-Hub")
+            logger.info("[Router] Detected arXiv identifier, trying arXiv first")
             return self._filter_chain(
                 self._build_chain(
                     [
@@ -137,28 +143,24 @@ class SourceManager:
                 exclude_sources,
             )
 
-        # A bare PMCID has no DOI or URL scheme for the generic OA chain to
-        # recognize.  Route it through the article-aware PMC source first;
-        # Europe PMC remains the provider fallback when the PMC page or PDF
-        # endpoint is temporarily unavailable.  This branch intentionally
-        # uses DOIProcessor's trusted extraction rather than a loose regex so
-        # an arbitrary URL/query containing ``PMC...`` cannot enter this path.
+        # Prefer the public dataset for bare IDs. Preserve explicit article
+        # URLs, but don't let PMC hand back a failed direct PDF unchanged.
         if DOIProcessor.extract_pmc_id(doi):
-            logger.info("[Router] Detected PMCID, using PMC -> Europe PMC fallback chain")
+            logger.info("[Router] Detected PMCID, using PMC and open-access repositories")
+            primary = ["PMC", PMC_DATA] if is_url_input else [PMC_DATA, "PMC"]
+            if direct_pdf and direct_failed:
+                primary = [PMC_DATA]
             return self._filter_chain(
                 self._build_chain(
-                    ["PMC", "Europe PMC", "Europe PMC OA", OPENAIRE_FALLBACK, "Sci-Hub"]
+                    [*primary, "Europe PMC", "Europe PMC OA", OPENAIRE_FALLBACK, "Sci-Hub"]
                 ),
                 exclude_sources,
             )
 
         # If the input is a URL, prefer URL-specific handlers first.
         if is_url_input:
-            path_lower = parsed.path.lower()
-            query_lower = (parsed.query or "").lower()
-            if path_lower.endswith(".pdf") or ".pdf" in query_lower:
-                logger.info("[Router] Detected direct PDF URL input, using Direct PDF only")
-                return self._filter_chain(self._build_chain(["Direct PDF"]), exclude_sources)
+            if direct_pdf:
+                return []
             logger.info("[Router] Detected URL input, using Direct PDF -> PMC -> HTML Landing")
             return self._filter_chain(
                 self._build_chain(["Direct PDF", "PMC", "HTML Landing"]), exclude_sources
@@ -168,27 +170,10 @@ class SourceManager:
         if year is None and self.enable_year_routing and doi.startswith("10."):
             year = self._get_year_smart(doi)
 
-        # Build source chain based on year
-        if year is None:
-            # Unknown year: retain the legacy-coverage fallback after OA discovery.
-            logger.info(
-                f"[Router] Year unknown for {doi}, using fast OA -> {OPENAIRE_FALLBACK} -> Sci-Hub"
-            )
-            chain = self._build_chain([*OPEN_ACCESS_SOURCE_CHAIN, OPENAIRE_FALLBACK, "Sci-Hub"])
-
-        elif year < self.year_threshold:
-            # Old papers: retain the legacy-coverage fallback after OA discovery.
-            logger.info(
-                f"[Router] Year {year} < {self.year_threshold}, using fast OA -> {OPENAIRE_FALLBACK} -> Sci-Hub"
-            )
-            chain = self._build_chain([*OPEN_ACCESS_SOURCE_CHAIN, OPENAIRE_FALLBACK, "Sci-Hub"])
-
-        else:
-            # New papers: do not include the legacy-coverage fallback.
-            logger.info(
-                f"[Router] Year {year} >= {self.year_threshold}, using fast OA -> {OPENAIRE_FALLBACK}"
-            )
-            chain = self._build_chain([*OPEN_ACCESS_SOURCE_CHAIN, OPENAIRE_FALLBACK])
+        names = [*OPEN_ACCESS_SOURCE_CHAIN, OPENAIRE_FALLBACK]
+        if year is None or year < self.year_threshold:
+            names.append("Sci-Hub")
+        chain = self._build_chain(names)
 
         if (
             "OSTI" in self.sources
@@ -198,7 +183,11 @@ class SourceManager:
             logger.info("[Router] Detected OSTI DOI, prioritizing OSTI source")
             chain = [self.sources["OSTI"], *chain]
 
-        return self._filter_chain(chain, exclude_sources)
+        chain = self._filter_chain(chain, exclude_sources)
+        logger.info(
+            "[Router] Year %s for %s, using %s", year or "unknown", doi, [s.name for s in chain]
+        )
+        return chain
 
     def _build_chain(self, source_names: list[str]) -> list[PaperSource]:
         """
@@ -215,7 +204,7 @@ class SourceManager:
             if name in self.sources:
                 chain.append(self.sources[name])
             else:
-                logger.warning(f"[Router] Source '{name}' not available, skipping")
+                logger.debug(f"[Router] Source '{name}' not available, skipping")
         return chain
 
     @staticmethod
@@ -280,7 +269,15 @@ class SourceManager:
         """
         chain = self.get_source_chain(doi, year, exclude_sources=exclude_sources)
 
-        if force_sequential or not PARALLEL_QUERY_ENABLED or len(chain) <= 1:
+        # A recognized repository identifier already specifies its provider.
+        # Try that provider before issuing unrelated metadata requests.
+        if (
+            force_sequential
+            or not PARALLEL_QUERY_ENABLED
+            or len(chain) <= 1
+            or chain[0].name in {"arXiv", "PMC"}
+            or (chain[0].name == PMC_DATA and DOIProcessor.extract_pmc_id(doi))
+        ):
             return self._query_sources_sequential(
                 doi,
                 chain,
@@ -288,16 +285,9 @@ class SourceManager:
                 html_snapshot_callback=html_snapshot_callback,
             )
 
-        if PARALLEL_QUERY_ENABLED and len(chain) > 1:
-            return self._query_sources_fast_then_slow(
-                doi,
-                chain,
-                html_snapshot_callback=html_snapshot_callback,
-            )
-        return self._query_sources_sequential(
+        return self._query_sources_fast_then_slow(
             doi,
             chain,
-            phase="sequential",
             html_snapshot_callback=html_snapshot_callback,
         )
 
@@ -317,18 +307,29 @@ class SourceManager:
         slow_chain = [source for source in chain if source.name in SLOW_SOURCES]
         attempts: list[SourceAttempt] = []
 
-        if fast_chain:
-            if len(fast_chain) > 1:
+        # Both Europe PMC queries use the same API host. Keep them as a
+        # second group when PMC Open Data is available so a slow response
+        # there cannot hold up an already resolved open copy.
+        groups = [fast_chain]
+        if any(source.name == PMC_DATA for source in fast_chain):
+            groups = [
+                [source for source in fast_chain if source.name not in EUROPE_PMC_SOURCES],
+                [source for source in fast_chain if source.name in EUROPE_PMC_SOURCES],
+            ]
+        for group in groups:
+            if not group:
+                continue
+            if len(group) > 1:
                 pdf_url, metadata, source, fast_attempts = self._query_sources_parallel(
                     doi,
-                    fast_chain,
+                    group,
                     phase="fast_parallel",
                     html_snapshot_callback=html_snapshot_callback,
                 )
             else:
                 pdf_url, metadata, source, fast_attempts = self._query_sources_sequential(
                     doi,
-                    fast_chain,
+                    group,
                     phase="fast_sequential",
                     html_snapshot_callback=html_snapshot_callback,
                 )

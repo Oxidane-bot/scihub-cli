@@ -1,7 +1,5 @@
 """
-OpenAIRE search API source implementation.
-
-Uses the OpenAIRE search API to resolve DOIs to OA repository links.
+Resolve DOIs to open repository links through the OpenAIRE Graph API.
 """
 
 from __future__ import annotations
@@ -44,7 +42,7 @@ class OpenAireSource(PaperSource):
     def __init__(self, timeout: int = 30, *, fast_fail: bool = False):
         self.fast_fail = fast_fail
         self.timeout = min(timeout, 5) if fast_fail else timeout
-        self.base_url = "https://api.openaire.eu/search/researchProducts"
+        self.base_url = "https://api.openaire.eu/graph/v2/researchProducts"
         self.session = requests.Session()
         self.session.trust_env = False
         self.session.headers.update({"User-Agent": "scihub-cli/1.0 (OpenAIRE OA lookup)"})
@@ -122,14 +120,12 @@ class OpenAireSource(PaperSource):
 
     def _fetch_from_api(self, doi: str) -> dict[str, Any] | None:
         try:
-            params = {"doi": doi, "format": "json"}
+            params = {"pid": doi}
             response = self.session.get(self.base_url, params=params, timeout=self.timeout)
 
             if response.status_code == 200:
                 data = response.json() or {}
-                results = self._ensure_list(
-                    ((data.get("response") or {}).get("results") or {}).get("result")
-                )
+                results = self._search_results(data, doi)
                 if not results:
                     raise PermanentError("DOI not found")
 
@@ -170,6 +166,8 @@ class OpenAireSource(PaperSource):
                         ]
                         landing_candidates: list[str] = []
                         for url in rank_urls:
+                            if self._should_skip_pdf_url(url):
+                                continue
                             if self._looks_like_pdf_url(url):
                                 pdf_url = url
                                 break
@@ -232,6 +230,60 @@ class OpenAireSource(PaperSource):
             raise RetryableError(f"Request error: {e}") from e
         except (KeyError, ValueError, TypeError) as e:
             raise PermanentError(f"Parse error: {e}") from e
+
+    @classmethod
+    def _search_results(cls, data: dict, doi: str) -> list[dict]:
+        """Adapt Graph v2 instances for the existing URL and metadata ranking."""
+        if not isinstance(data, dict):
+            return []
+        if "results" not in data:
+            # Older Search API responses already use the nested OAF format.
+            return cls._ensure_list(
+                ((data.get("response") or {}).get("results") or {}).get("result")
+            )
+
+        def _dois(node: dict) -> set[str]:
+            return {
+                cls._normalize_doi_for_match(pid.get("value"))
+                for pid in cls._ensure_list(node.get("pids"))
+                if isinstance(pid, dict) and str(pid.get("scheme")).lower() == "doi"
+            }
+
+        target = cls._normalize_doi_for_match(doi)
+        results = []
+        for work in cls._ensure_list(data["results"]):
+            if not isinstance(work, dict):
+                continue
+            work_dois = _dois(work)
+            instances = []
+            for item in cls._ensure_list(work.get("instances")):
+                if not isinstance(item, dict):
+                    continue
+                access = item.get("accessRight")
+                if not isinstance(access, dict) or access.get("label") != "OPEN":
+                    continue
+                # Graph can merge preprints, translations and published papers.
+                # Inherit a work DOI only when the work identifies one paper.
+                item_dois = _dois(item)
+                if (item_dois or work_dois) != {target}:
+                    continue
+                instances.append(
+                    {
+                        "pid": target if item_dois else None,
+                        "url": item.get("urls"),
+                        "accessright": "OPEN",
+                        "publicationDate": item.get("publicationDate"),
+                    }
+                )
+            if instances:
+                record = {
+                    "pid": target,
+                    "title": work.get("mainTitle"),
+                    "publicationDate": work.get("publicationDate"),
+                    "children": {"instance": instances},
+                }
+                results.append({"metadata": {"oaf:entity": {"oaf:result": record}}})
+        return results
 
     @staticmethod
     def _ensure_list(value: Any) -> list[Any]:

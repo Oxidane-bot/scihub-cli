@@ -322,3 +322,63 @@ def test_openaire_exact_child_metadata_overrides_wrong_parent_metadata():
     assert metadata["pdf_url"] == "https://repo.example/exact.pdf"
     assert metadata["title"] == "Exact title"
     assert metadata["year"] == 2024
+
+
+def test_graph_api_uses_exact_open_instance_from_merged_work():
+    doi = "10.1000/Target"
+    target = {"scheme": "doi", "value": "10.1000/target"}
+    other = {"scheme": "doi", "value": "10.1000/other"}
+    open_access = {"label": "OPEN"}
+    data = {
+        "results": [
+            {
+                "mainTitle": "Test study",
+                "publicationDate": "2016-06-30",
+                "pids": [target, other],
+                "instances": [
+                    {"accessRight": open_access, "urls": ["https://repo.example/unknown.pdf"]},
+                    {
+                        "accessRight": open_access,
+                        "pids": [other],
+                        "urls": ["https://repo.example/related.pdf"],
+                    },
+                    {
+                        "accessRight": {"label": "CLOSED"},
+                        "pids": [target],
+                        "urls": ["https://repo.example/closed.pdf"],
+                    },
+                    {
+                        "accessRight": open_access,
+                        "pids": [target],
+                        "urls": ["https://repo.example/target.pdf"],
+                        "publicationDate": "2020-01-02",
+                    },
+                ],
+            }
+        ]
+    }
+    source = OpenAireSource(timeout=5)
+    with patch.object(source.session, "get", return_value=_make_json_response(data)) as get:
+        metadata = source.get_metadata(doi)
+    get.assert_called_once_with(
+        "https://api.openaire.eu/graph/v2/researchProducts", params={"pid": doi}, timeout=5
+    )
+    assert metadata["pdf_url"] == "https://repo.example/target.pdf"
+    assert metadata["year"] == 2020
+    assert metadata["title"] == "Test study"
+    assert metadata["is_oa"] is True
+
+
+def test_graph_api_inherits_only_unambiguous_work_doi():
+    work = {
+        "pids": [{"scheme": "doi", "value": "10.1000/target"}],
+        "instances": [
+            {"accessRight": {"label": "OPEN"}, "urls": ["https://repo.example/target.pdf"]}
+        ],
+    }
+    source = OpenAireSource()
+    with patch.object(source.session, "get", return_value=_make_json_response({"results": [work]})):
+        assert source.get_pdf_url("10.1000/other") is None
+        assert source.get_pdf_url("10.1000/target") == "https://repo.example/target.pdf"
+    work["pids"].append({"scheme": "doi", "value": "10.1000/other"})
+    assert source._search_results({"results": [work]}, "10.1000/target") == []

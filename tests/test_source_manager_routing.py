@@ -190,3 +190,30 @@ def test_parallel_query_retains_lower_priority_url_candidates():
         "Unpaywall",
     }
     assert secondary.calls == 1
+
+
+def test_open_pmc_copy_avoids_duplicate_europe_pmc_queries():
+    data = _BlockingURLSource("PMC Open Data", "https://example.org/current.pdf")
+    europe = _BlockingURLSource("Europe PMC", "https://example.org/other.pdf")
+    manager = SourceManager([data, europe], enable_year_routing=False)
+    assert manager.get_pdf_url("10.1234/article") == data.url
+    assert data.calls == 1
+    assert europe.calls == 0
+
+
+def test_europe_pmc_remains_available_when_open_dataset_has_no_pdf():
+    data = _StubSource("PMC Open Data", can_handle_result=True)
+    europe = _BlockingURLSource("Europe PMC", "https://example.org/other.pdf")
+    manager = SourceManager([data, europe], enable_year_routing=False)
+    url, _, _, attempts = manager.get_pdf_url_with_metadata_and_trace("10.1234/article")
+    assert url == europe.url
+    assert [a["status"] for a in attempts] == ["no_result", "success"]
+
+
+def test_pmc_direct_pdf_retry_can_reach_open_dataset():
+    sources = [_StubSource("Direct PDF"), _StubSource("PMC"), _StubSource("PMC Open Data")]
+    manager = SourceManager(sources, enable_year_routing=False)
+    url = "https://pmc.ncbi.nlm.nih.gov/articles/PMC123/pdf/main.pdf"
+    assert [s.name for s in manager.get_source_chain(url)] == ["Direct PDF"]
+    fallback = manager.get_source_chain(url, exclude_sources={"Direct PDF"})
+    assert [s.name for s in fallback] == ["PMC Open Data"]

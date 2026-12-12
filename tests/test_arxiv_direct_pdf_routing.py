@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from scihub_cli.client import SciHubClient
 from scihub_cli.core.source_manager import SourceManager
 from scihub_cli.sources.base import PaperSource
@@ -35,8 +37,9 @@ class _WritingDownloader:
         return True, None
 
 
-def test_arxiv_pdf_url_uses_direct_download_and_reasonable_filename(tmp_path: Path):
-    url = "https://arxiv.org/pdf/1706.03762.pdf"
+@pytest.mark.parametrize("suffix", [".pdf", ""])
+def test_arxiv_pdf_url_uses_direct_download_and_reasonable_filename(tmp_path: Path, suffix: str):
+    url = f"https://arxiv.org/pdf/1706.03762{suffix}"
     manager = SourceManager(
         sources=[DirectPDFSource(), _ExplodingArxivSource()],
         enable_year_routing=False,

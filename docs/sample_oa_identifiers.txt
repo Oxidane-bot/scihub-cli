@@ -1,0 +1,39 @@
+# Sample A. Mixed inputs with arXiv, ERIC, PMC and journal DOIs.
+# arXiv (OA)
+https://arxiv.org/abs/1706.03762
+https://arxiv.org/abs/1810.04805
+https://arxiv.org/abs/1409.1556
+https://arxiv.org/abs/1512.03385
+
+# Direct PDF / PMC
+https://files.eric.ed.gov/fulltext/EJ1358705.pdf
+https://europepmc.org/articles/PMC6505544?pdf=render
+
+# DOI (OA)
+10.1371/journal.pone.0250916
+10.1371/journal.pone.0276202
+
+10.7717/peerj.4375
+
+# Other arXiv ID formats
+1312.6114
+https://arxiv.org/pdf/1607.06450
+hep-th/9901001
+arXiv:math/0211159
+https://arxiv.org/abs/hep-th/9711200
+10.48550/arXiv.2005.14165
+https://doi.org/10.48550/arXiv.1502.03167
+
+# Sample B. Additional identifiers, including unresolved inputs.
+https://arxiv.org/abs/2203.02155
+arXiv:1202.2745v1
+10.48550/arXiv.2302.13971
+quant-ph/9508027
+PMC7153055
+PMC11021330
+10.1038/s41467-021-27699-2
+10.3389/fenrg.2021.627864
+10.3390/ijms222212456
+10.1371/journal.pmed.0020124
+10.7554/eLife.00003
+10.1038/s41586-020-2649-2

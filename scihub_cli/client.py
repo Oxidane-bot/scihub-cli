@@ -46,6 +46,7 @@ from .sources.html_landing_source import HTMLLandingSource
 from .sources.openaire_source import OpenAireSource
 from .sources.openalex_source import OpenAlexSource
 from .sources.osti_source import OSTISource
+from .sources.pmc_open_data_source import PMCOpenDataSource
 from .sources.pmc_source import PMCSource
 from .sources.scihub_source import SciHubSource
 from .sources.unpaywall_source import UnpaywallSource
@@ -135,14 +136,16 @@ class SciHubClient:
         # Multi-source support
         if source_manager is None:
             # Initialize paper sources
-            sources = [
-                SciHubSource(
-                    mirror_manager=self.mirror_manager,
-                    parser=self.parser,
-                    doi_processor=self.doi_processor,
-                    downloader=self.downloader,
+            sources = []
+            if self.mirror_manager.mirrors:
+                sources.append(
+                    SciHubSource(
+                        mirror_manager=self.mirror_manager,
+                        parser=self.parser,
+                        doi_processor=self.doi_processor,
+                        downloader=self.downloader,
+                    )
                 )
-            ]
 
             # Direct URL sources: enable direct PDF and PMC handling for URL inputs
             sources.insert(0, HTMLLandingSource(downloader=self.downloader))
@@ -191,6 +194,7 @@ class SciHubClient:
             else:
                 logger.info("CORE source disabled by configuration")
 
+            sources.append(PMCOpenDataSource(timeout=min(5, self.timeout)))
             # OpenAIRE is a sequential fallback after faster OA sources.
             sources.append(OpenAireSource(timeout=self.timeout, fast_fail=self.fast_fail))
 
@@ -547,6 +551,14 @@ class SciHubClient:
                     source_attempts=source_attempts,
                 )
             )
+            # A sequential retry should reach providers that have not run yet.
+            # Avoid replaying exhausted API lookups for the same identifier.
+            if retry_identifier == identifier:
+                attempted_sources.update(
+                    attempt["source"]
+                    for attempt in source_attempts
+                    if attempt.get("status") == "no_result" and attempt.get("source")
+                )
 
             fallback_round += 1
             logger.info(
@@ -572,11 +584,12 @@ class SciHubClient:
                 exclude_sources=attempted_sources if attempted_sources else None,
                 force_sequential=True,
             )
-            download_url, metadata, source, retry_attempts = retry_result
-            if not download_url:
-                break
+            retry_url, retry_metadata, retry_source, retry_attempts = retry_result
             if retry_attempts:
                 source_attempts.extend(retry_attempts)
+            if not retry_url:
+                break
+            download_url, metadata, source = retry_url, retry_metadata, retry_source
 
             if source and source in attempted_sources:
                 # Custom source managers may ignore ``exclude_sources``.  A
@@ -888,11 +901,7 @@ class SciHubClient:
                         continue
                     _add(item.get("url"))
             _add(metadata.get("core_download_url"))
-        for candidate in self._derive_pmc_fallback_download_candidates(
-            primary_url=primary_url,
-            source=source,
-            fast_fail=self.fast_fail,
-        ):
+        for candidate in self._derive_pmc_fallback_download_candidates(primary_url):
             _add(candidate)
 
         return candidates
@@ -935,35 +944,11 @@ class SciHubClient:
         return cleaned
 
     @staticmethod
-    def _derive_pmc_fallback_download_candidates(
-        *, primary_url: str, source: str | None, fast_fail: bool = False
-    ) -> list[str]:
-        """
-        Derive alternate PMC download endpoints for challenge-prone PMC PDF links.
-        """
-        try:
-            parsed = urlparse(primary_url.strip())
-        except ValueError:
+    def _derive_pmc_fallback_download_candidates(primary_url: str) -> list[str]:
+        """Only derive alternate PDF URLs from a recognized PMC article endpoint."""
+        pmc_id = DOIProcessor.extract_pmc_id(primary_url)
+        if not pmc_id:
             return []
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            return []
-
-        host = parsed.netloc.lower()
-        source_name = (source or "").strip().lower()
-        if (
-            source_name not in {"pmc", "europe pmc", "europe pmc oa"}
-            and "pmc.ncbi.nlm.nih.gov" not in host
-            and "ncbi.nlm.nih.gov" not in host
-            and "europepmc.org" not in host
-        ):
-            return []
-
-        match = re.search(r"(PMC\d+)", primary_url, re.IGNORECASE)
-        if not match:
-            return []
-        pmc_id = match.group(1).upper()
-
-        del fast_fail
         return [
             f"https://europepmc.org/backend/ptpmcrender.fcgi?accid={pmc_id}&blobtype=pdf",
             f"https://europepmc.org/articles/{pmc_id}?pdf=render",

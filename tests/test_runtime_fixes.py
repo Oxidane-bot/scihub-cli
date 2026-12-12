@@ -158,3 +158,40 @@ def test_collision_reservations_are_atomic_and_released(tmp_path: Path):
     manager.release_output_path(first, remove_file=True)
     manager.release_output_path(second, remove_file=True)
     assert not list(tmp_path.glob("*.scihub-cli.lock"))
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ([], None),
+        (["--no-scihub"], []),
+        (
+            ["--scihub-mirror", "https://one.example/,https://two.example,https://one.example"],
+            ["https://one.example", "https://two.example"],
+        ),
+    ],
+)
+def test_cli_mirror_options(monkeypatch, tmp_path, options, expected):
+    clients = []
+
+    def record_client(client, *_args):
+        clients.append(client)
+        return []
+
+    monkeypatch.setattr(SciHubClient, "download_from_file", record_client)
+    monkeypatch.setattr(sys, "argv", ["scihub-cli", "ids.txt", "-o", str(tmp_path), *options])
+    assert main() == 0
+    client = clients[0]
+    if expected is not None:
+        assert client.mirror_manager.mirrors == expected
+    assert ("Sci-Hub" in client.source_manager.sources) == (expected != [])
+    assert "PMC Open Data" in client.source_manager.sources
+
+
+def test_no_scihub_conflicts_with_explicit_mirror(monkeypatch):
+    monkeypatch.setattr(
+        sys, "argv", ["scihub-cli", "ids.txt", "--no-scihub", "-m", "https://one.example"]
+    )
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2

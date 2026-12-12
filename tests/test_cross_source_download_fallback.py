@@ -252,3 +252,26 @@ def test_fallback_decision_uses_only_current_round_errors(tmp_path: Path):
         )
         == 1
     )
+
+
+def test_fallback_skips_exhausted_providers_and_records_unsuccessful_queries(tmp_path):
+    class _ExhaustedManager(_RequeryingSourceManager):
+        def get_pdf_url_with_metadata_and_trace(self, identifier, **kwargs):
+            url, metadata, source, attempts = super().get_pdf_url_with_metadata_and_trace(
+                identifier, **kwargs
+            )
+            if kwargs.get("force_sequential"):
+                return None, None, None, [{"source": "OpenAIRE", "status": "no_result"}]
+            attempts.append({"source": "PMC Open Data", "status": "no_result"})
+            return url, metadata, source, attempts
+
+    first = "https://example.org/first.pdf"
+    manager = _ExhaustedManager(first, "https://example.org/second.pdf")
+    client = _make_client(tmp_path, manager, _FailThenSucceedDownloader(first, ""))
+    result = client.download_paper("10.1234/test")
+
+    assert not result.success
+    assert manager.calls[1]["exclude_sources"] == {"OpenAlex", "PMC Open Data"}
+    assert result.source == "OpenAlex"
+    assert result.download_url == first
+    assert result.source_attempts[-1] == {"source": "OpenAIRE", "status": "no_result"}

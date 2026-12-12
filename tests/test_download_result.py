@@ -621,3 +621,12 @@ def test_sciencedirect_url_can_fallback_to_resolved_doi_after_url_lookup(tmp_pat
     assert result.file_path
     assert result.normalized_identifier == resolved_doi
     assert source_manager.calls == [article_url, resolved_doi]
+
+
+def test_pmc_fallback_does_not_follow_unrelated_pmc_tokens():
+    for url in (
+        "https://example.org/paper.pdf?pmcid=PMC123",
+        "https://europepmc.org/search?query=PMC123",
+        "https://pmc.ncbi.nlm.nih.gov.example/articles/PMC123/main.pdf",
+    ):
+        assert SciHubClient._derive_pmc_fallback_download_candidates(url) == []

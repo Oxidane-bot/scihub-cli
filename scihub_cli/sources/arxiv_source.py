@@ -3,10 +3,10 @@ arXiv source implementation.
 """
 
 import re
-from urllib.parse import urlparse
 
 import requests
 
+from ..core.doi_processor import DOIProcessor
 from ..utils.logging import get_logger
 from ..utils.retry import (
     APIRetryConfig,
@@ -44,47 +44,13 @@ class ArxivSource(PaperSource):
         return "arXiv"
 
     def can_handle(self, identifier: str) -> bool:
-        """
-        Check if this identifier is an arXiv paper.
-
-        Supports formats:
-        - arXiv:YYMM.NNNNN (e.g., arXiv:2401.12345)
-        - YYMM.NNNNN (e.g., 2401.12345)
-        - YYMM.NNNNNvN (e.g., 2401.12345v1)
-        - Old format: YYMM.NNNN (4 digits, pre-2015)
-        """
-        arxiv_id = self._extract_arxiv_id(identifier)
-        return arxiv_id is not None
+        """Accept the same arXiv IDs, URLs and assigned DOIs as batch deduplication."""
+        return DOIProcessor.extract_arxiv_id(identifier) is not None
 
     def get_pdf_url(self, identifier: str) -> str | None:
-        """
-        Get PDF download URL from arXiv.
-
-        Args:
-            identifier: The arXiv ID or identifier
-
-        Returns:
-            PDF URL if valid arXiv paper, None otherwise
-        """
-        arxiv_id = self._extract_arxiv_id(identifier)
-        if not arxiv_id:
-            return None
-
-        # arXiv PDF URL is predictable
-        pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
-
-        # Verify the PDF exists by doing a HEAD request
-        try:
-            response = self.session.head(pdf_url, timeout=self.timeout, allow_redirects=True)
-            if response.status_code == 200:
-                logger.info(f"[arXiv] Found paper: {arxiv_id}")
-                return pdf_url
-            else:
-                logger.warning(f"[arXiv] Paper not found: {arxiv_id} (HTTP {response.status_code})")
-                return None
-        except requests.RequestException as e:
-            logger.warning(f"[arXiv] Failed to verify PDF for {arxiv_id}: {e}")
-            return None
+        """Let the download layer validate the PDF in one GET, without a HEAD preflight."""
+        arxiv_id = DOIProcessor.extract_arxiv_id(identifier)
+        return f"https://arxiv.org/pdf/{arxiv_id}" if arxiv_id else None
 
     def get_metadata(self, identifier: str) -> dict[str, str] | None:
         """
@@ -96,7 +62,7 @@ class ArxivSource(PaperSource):
         Returns:
             Dictionary with title, year, etc. or None
         """
-        arxiv_id = self._extract_arxiv_id(identifier)
+        arxiv_id = DOIProcessor.extract_arxiv_id(identifier)
         if not arxiv_id:
             return None
 
@@ -142,7 +108,7 @@ class ArxivSource(PaperSource):
         """
         try:
             # arXiv API query
-            url = "http://export.arxiv.org/api/query"
+            url = "https://export.arxiv.org/api/query"
             params = {"id_list": arxiv_id, "max_results": 1}
 
             response = self.session.get(url, params=params, timeout=self.timeout)
@@ -206,48 +172,3 @@ class ArxivSource(PaperSource):
         except Exception as e:
             logger.warning(f"[arXiv] Error parsing response for {arxiv_id}: {e}")
             raise PermanentError(f"Parse error: {e}") from e
-
-    def _extract_arxiv_id(self, identifier: str) -> str | None:
-        """
-        Extract arXiv ID from various formats.
-
-        Supports:
-        - arXiv:YYMM.NNNNN
-        - YYMM.NNNNN
-        - YYMM.NNNNNvN (with version)
-        - Old format: YYMM.NNNN (pre-2015)
-
-        Args:
-            identifier: The input identifier
-
-        Returns:
-            Clean arXiv ID (without 'arXiv:' prefix) or None
-        """
-        # Remove 'arxiv:' prefix if present (case insensitive)
-        clean = re.sub(r"^arxiv:", "", identifier, flags=re.IGNORECASE).strip()
-
-        # Extract from arXiv URLs (abs/pdf/e-print)
-        parsed = urlparse(clean)
-        if parsed.scheme in {"http", "https"} and parsed.netloc:
-            domain = parsed.netloc.lower()
-            if "arxiv.org" in domain:
-                path = parsed.path.lstrip("/")
-                for prefix in ("abs/", "pdf/", "e-print/", "html/"):
-                    if path.startswith(prefix):
-                        candidate = path[len(prefix) :]
-                        if candidate.endswith(".pdf"):
-                            candidate = candidate[: -len(".pdf")]
-                        if "/" in candidate:
-                            candidate = candidate.split("/", 1)[0]
-                        clean = candidate
-                        break
-
-        # New format (2015+): YYMM.NNNNN or YYMM.NNNNNvN
-        if re.match(r"^\d{4}\.\d{4,5}(v\d+)?$", clean):
-            return clean
-
-        # Old format (pre-2015): YYMM.NNNN (4 digits)
-        if re.match(r"^\d{4}\.\d{4}(v\d+)?$", clean):
-            return clean
-
-        return None
