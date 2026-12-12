@@ -32,6 +32,11 @@ A command-line tool for batch downloading academic papers with multi-source supp
 
 ## Recent Updates
 
+### v0.6.2
+
+- Forward the Sci-Hub article-page `Referer` when downloading PDFs hosted on `sci.bban.top` and other Sci-Hub hosts, using thread-safe per-URL referer tracking and invalidating mirror caches when `bban.top` downloads fail.
+- Detect Cloudflare Turnstile interstitials on Sci-Hub mirrors as block pages, reject self-redirect download links, and send the `scihub_verified=1` cookie on `sci-hub.*` page requests.
+
 ### v0.6.1
 
 - OpenAlex and Unpaywall now retain up to two additional open PDF copies per source on separate hosts. The client skips duplicate URLs and rejects provider responses that report a different DOI.

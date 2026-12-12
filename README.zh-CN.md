@@ -32,6 +32,11 @@
 
 ## 最近更新
 
+### v0.6.2
+
+- 下载 `sci.bban.top` 等 Sci-Hub 托管的 PDF 时自动转发对应文章页的 `Referer`（支持并发批处理下的按 URL 线程安全追踪），并在 `bban.top` 下载失败时使镜像缓存失效。
+- 将 Sci-Hub 镜像上的 Cloudflare Turnstile 验证页识别为拦截页、拒绝指向当前页面自身的重定向链接，并在请求 `sci-hub.*` 页面时附带 `scihub_verified=1` Cookie。
+
 ### v0.6.1
 
 - OpenAlex 和 Unpaywall 各自最多保留两个来自不同主机的开放 PDF 副本。下载时跳过重复链接，忽略返回的 DOI 与请求不一致的记录。
